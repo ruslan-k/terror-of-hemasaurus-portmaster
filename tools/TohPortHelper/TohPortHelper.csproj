@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Optimize>true</Optimize>
+    <DebugType>none</DebugType>
+    <GameDir Condition="'$(GameDir)' == ''">/home/ruslan/.local/share/Steam/steamapps/common/Terror of Hemasaurus</GameDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="MonoGame.Framework">
+      <HintPath>$(GameDir)/MonoGame.Framework.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="KFFramework">
+      <HintPath>$(GameDir)/KFFramework.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="FarseerPhysics MonoGame">
+      <HintPath>$(GameDir)/FarseerPhysics MonoGame.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

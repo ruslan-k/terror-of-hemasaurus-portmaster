@@ -1,0 +1,33 @@
+{
+  "version": 3,
+  "name": "terrorofhemasaurus.zip",
+  "items": [
+    "Terror of Hemasaurus.sh",
+    "terrorofhemasaurus"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Terror of Hemasaurus",
+    "porter": [
+      "ruslan-k"
+    ],
+    "desc": "Play as a giant monster and wreak havoc on mankind in this retro city-smashing arcade game! Punch buildings, slap helicopters, eat humans, kick cars, and unleash carnage across 30+ destructible stages.",
+    "desc_md": null,
+    "inst": "Copy the Terror of Hemasaurus Steam game files (Content/, Stages/, Story/, Text/, and managed DLLs) into ports/terrorofhemasaurus/gamedata/ and apply the included ARM64 patcher.",
+    "inst_md": null,
+    "genres": [
+      "action",
+      "arcade"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": [
+      "mono-6.12.0.122-aarch64.squashfs"
+    ],
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ]
+  }
+}

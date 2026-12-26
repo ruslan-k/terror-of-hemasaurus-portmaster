@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./Terror of Hemasaurus.sh</path>
+    <name>Terror of Hemasaurus</name>
+    <desc>Play as a giant monster and wreak havoc on mankind in this retro city-smashing arcade game! Punch buildings, slap helicopters, eat humans, kick cars, and unleash carnage across 30+ destructible stages.</desc>
+    <releasedate>20221017T000000</releasedate>
+    <developer>Loren Lemcke</developer>
+    <publisher>Digerati</publisher>
+    <genre>Action</genre>
+    <image>./terrorofhemasaurus/cover.png</image>
+  </game>
+</gameList>

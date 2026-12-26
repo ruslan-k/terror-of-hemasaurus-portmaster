@@ -1,0 +1,640 @@
+using System;
+using System.IO;
+using System.Linq;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+namespace TohPatcher;
+
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("Usage: TohPatcher <input.exe> <TohPortHelper.dll> <output.exe> [input_mg.dll output_mg.dll]");
+            return 2;
+        }
+
+        string inputExe = Path.GetFullPath(args[0]);
+        string helperDll = Path.GetFullPath(args[1]);
+        string outputExe = Path.GetFullPath(args[2]);
+
+        if (args.Length >= 5)
+        {
+            PatchMonoGameToGles3(Path.GetFullPath(args[3]), Path.GetFullPath(args[4]));
+        }
+
+        var resolver = new DefaultAssemblyResolver();
+        resolver.AddSearchDirectory(Path.GetDirectoryName(inputExe));
+        resolver.AddSearchDirectory(Path.GetDirectoryName(helperDll));
+
+        using var asm = AssemblyDefinition.ReadAssembly(inputExe, new ReaderParameters { AssemblyResolver = resolver, ReadWrite = false });
+        using var helperAsm = AssemblyDefinition.ReadAssembly(helperDll, new ReaderParameters { AssemblyResolver = resolver });
+
+        var mod = asm.MainModule;
+        var helperMod = helperAsm.MainModule;
+
+        MethodReference ImportHelper(string typeName, string methodName, int? paramCount = null)
+        {
+            var t = helperMod.GetType(typeName) ?? throw new Exception($"Helper type not found: {typeName}");
+            var m = t.Methods.FirstOrDefault(x => x.Name == methodName && (!paramCount.HasValue || x.Parameters.Count == paramCount.Value))
+                    ?? throw new Exception($"Helper method not found: {typeName}.{methodName}");
+            return mod.ImportReference(m);
+        }
+
+        TypeDefinition GetType(string fullName) =>
+            mod.GetType(fullName) ?? throw new Exception($"Target type not found: {fullName}");
+
+        MethodDefinition GetMethod(TypeDefinition t, string name, int? paramCount = null) =>
+            t.Methods.FirstOrDefault(m => m.Name == name && (!paramCount.HasValue || m.Parameters.Count == paramCount.Value))
+            ?? throw new Exception($"Target method not found: {t.FullName}.{name}");
+
+        // ------------------------------------------------------------
+        // 1. Clean Steamworks bypass (prevents steam_api64.dll P/Invoke)
+        // ------------------------------------------------------------
+        var steamMgr = GetType("TerrorOfHemasaurus.SteamManager");
+        ReplaceWithVoidRet(GetMethod(steamMgr, "Initialize"));
+        ReplaceWithBoolRet(GetMethod(steamMgr, "IsSteamEnabled"), false);
+        var game1 = GetType("TerrorOfHemasaurus.Game1");
+        ReplaceWithVoidRet(GetMethod(game1, "HelloFacepunchSteamworks_Exiting"));
+        Console.WriteLine("[Patch 1] SteamManager & SteamClient.Shutdown cleanly bypassed");
+
+        // ------------------------------------------------------------
+        // 2. Native handheld resolutions in ViewManager
+        // ------------------------------------------------------------
+        var viewMgr = GetType("TerrorOfHemasaurus.ViewManager");
+        var regModesHelper = ImportHelper("TohPortHelper.PortPatches", "RegisterHandheldModes", 0);
+        var ensureResHelper = ImportHelper("TohPortHelper.PortPatches", "EnsureHandheldResolutions", 1);
+
+        // Register handheld modes before GetDefaultPCResolution & SetDefaults & populateResolutions
+        foreach (string mName in new[] { "GetDefaultPCResolution", "SetDefaults", "populateResolutions" })
+        {
+            var m = GetMethod(viewMgr, mName);
+            var il = m.Body.GetILProcessor();
+            il.InsertBefore(m.Body.Instructions[0], Instruction.Create(OpCodes.Call, regModesHelper));
+        }
+
+        // Also ensure CurrentDisplayMode is always present at the end of populateResolutions()
+        var popRes = GetMethod(viewMgr, "populateResolutions");
+        var thisGameField = viewMgr.Fields.First(f => f.Name == "thisGame");
+        var getGdMethod = mod.ImportReference(
+            thisGameField.FieldType.Resolve().Properties.First(p => p.Name == "GraphicsDevice").GetMethod);
+        InsertBeforeAllRetsSafe(popRes,
+            Instruction.Create(OpCodes.Ldsfld, thisGameField),
+            Instruction.Create(OpCodes.Callvirt, getGdMethod),
+            Instruction.Create(OpCodes.Call, ensureResHelper));
+        Console.WriteLine("[Patch 2] Handheld resolutions (640x480..1920x1080 + dynamic CurrentDisplayMode) added to ViewManager");
+
+        // ------------------------------------------------------------
+        // 3. BloomFilter mip-pyramid + half-res + zero-strength skip
+        // ------------------------------------------------------------
+        var bloomType = GetType("TerrorOfHemasaurus.BloomFilter");
+
+        // 3a. UpdateResolution: call PortPatches.UpdateBloomTargets(this, width, height); if true -> ret;
+        var updRes = GetMethod(bloomType, "UpdateResolution", 2);
+        {
+            var il = updRes.Body.GetILProcessor();
+            var origFirst = updRes.Body.Instructions[0];
+            var helper = ImportHelper("TohPortHelper.PortPatches", "UpdateBloomTargets", 3);
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_1));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_2));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, helper));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+        }
+
+        // 3b. BloomFilter.Draw(Texture2D inputTexture, int width, int height):
+        //     var skipTex = PortPatches.TrySkipBloomDraw(this, ref width, ref height);
+        //     if (skipTex != null) return skipTex;
+        var bloomDraw = GetMethod(bloomType, "Draw", 3);
+        {
+            var il = bloomDraw.Body.GetILProcessor();
+            var origFirst = bloomDraw.Body.Instructions[0];
+            var helper = ImportHelper("TohPortHelper.PortPatches", "TrySkipBloomDraw", 3);
+            var skipLocal = new VariableDefinition(bloomDraw.ReturnType);
+            bloomDraw.Body.Variables.Add(skipLocal);
+            bloomDraw.Body.InitLocals = true;
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarga, bloomDraw.Parameters[1]));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarga, bloomDraw.Parameters[2]));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, helper));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Stloc, skipLocal));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldloc, skipLocal));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldloc, skipLocal));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+        }
+
+        // 3c. Fix Story mode bloom draw in Game1.Draw so half-res bloom stretches to full screen
+        //     Original in Story: spriteBatch.Draw(bloom, new Vector2(0f, 0f), Color.White)
+        //     Replace with:      spriteBatch.Draw(bloom, new Rectangle(0, 0, graphics.PreferredBackBufferWidth, graphics.PreferredBackBufferHeight), Color.White)
+        var game1Draw = GetMethod(game1, "Draw", 1);
+        PatchStoryBloomDraw(mod, game1, game1Draw);
+        Console.WriteLine("[Patch 3] BloomFilter mip pyramid + half-res + zero-strength skip + Story stretch fix applied");
+
+        // ------------------------------------------------------------
+        // 4. Defer 200.7 MiB BootUp logos + 436 MiB Music in AssetManager
+        //    and unload BootUp textures on Menu entry
+        // ------------------------------------------------------------
+        var assetMgr = GetType("TerrorOfHemasaurus.AssetManager");
+        var assetBase = assetMgr.NestedTypes.First(t => t.Name == "Asset");
+        var assetLoad = GetMethod(assetBase, "Load", 1);
+        var nameGetter = assetBase.Properties.First(p => p.Name == "name").GetMethod;
+        var loadedSetter = assetBase.Properties.First(p => p.Name == "loaded").SetMethod;
+        {
+            var il = assetLoad.Body.GetILProcessor();
+            var origFirst = assetLoad.Body.Instructions[0];
+            var shouldSkip = ImportHelper("TohPortHelper.PortPatches", "ShouldSkipPreload", 1);
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, nameGetter));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, shouldSkip));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldc_I4_1));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, loadedSetter));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+        }
+
+        var bootUp = GetType("TerrorOfHemasaurus.BootUp");
+        var bootLoad = GetMethod(bootUp, "LoadContent", 1);
+        {
+            var il = bootLoad.Body.GetILProcessor();
+            var origFirst = bootLoad.Body.Instructions[0];
+            var getBootCm = ImportHelper("TohPortHelper.PortPatches", "GetBootContentManager", 1);
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, getBootCm));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Starg, bootLoad.Parameters[0]));
+        }
+
+        var bootGotoMenu = GetMethod(bootUp, "GotoMenu", 0);
+        {
+            var unloadBoot = ImportHelper("TohPortHelper.PortPatches", "UnloadBootContent", 0);
+            InsertBeforeAllRetsSafe(bootGotoMenu, Instruction.Create(OpCodes.Call, unloadBoot));
+        }
+        Console.WriteLine("[Patch 4] AssetManager defer + BootUp temporary ContentManager (frees 200.7 MiB on Menu entry) applied");
+
+        // ------------------------------------------------------------
+        // 5. Lazy on-demand MusicManager (saves ~405 MiB RAM!)
+        // ------------------------------------------------------------
+        var musicMgr = GetType("TerrorOfHemasaurus.MusicManager");
+        HookBoolPrefix(GetMethod(musicMgr, "Initialize", 0), ImportHelper("TohPortHelper.LazyMusic", "Initialize", 0));
+        HookBoolPrefix1Arg(GetMethod(musicMgr, "Update", 1), ImportHelper("TohPortHelper.LazyMusic", "Update", 1));
+        HookBoolPrefix(GetMethod(musicMgr, "StopCurrentTrack", 0), ImportHelper("TohPortHelper.LazyMusic", "StopCurrentTrack", 0));
+        HookBoolPrefix1Arg(GetMethod(musicMgr, "SwapTrack", 1), ImportHelper("TohPortHelper.LazyMusic", "SwapTrack", 1));
+        HookBoolPrefix1Arg(GetMethod(musicMgr, "StartTrackFadeIn", 1), ImportHelper("TohPortHelper.LazyMusic", "StartTrackFadeIn", 1));
+        HookBoolPrefix1Arg(GetMethod(musicMgr, "StartTrackNoFadeIn", 1), ImportHelper("TohPortHelper.LazyMusic", "StartTrackNoFadeIn", 1));
+
+        var playNamed = ImportHelper("TohPortHelper.LazyMusic", "PlayNamed", 5);
+        var stopNamed = ImportHelper("TohPortHelper.LazyMusic", "StopNamed", 1);
+
+        // Hook Play*/Stop* convenience methods
+        HookPlayNamed(GetMethod(musicMgr, "PlayTrack1", 0), playNamed, "track1", false, false, false, false);
+        HookStopNamed(GetMethod(musicMgr, "StopTrack1", 0), stopNamed, "track1");
+        HookPlayNamed(GetMethod(musicMgr, "PlayMenuTrack", 0), playNamed, "menuTrack", true, false, false, false);
+        HookStopNamed(GetMethod(musicMgr, "StopMenuTrack", 0), stopNamed, "menuTrack");
+        HookPlayNamed(GetMethod(musicMgr, "PlayBonusStageTrack", 0), playNamed, "bonusTrack", true, true, false, false);
+        HookStopNamed(GetMethod(musicMgr, "StopBonusStageTrack", 0), stopNamed, "bonusTrack");
+        HookPlayNamed(GetMethod(musicMgr, "PlayStageClearTrack", 0), playNamed, "stageclearTrack", false, false, true, false);
+        HookPlayNamed(GetMethod(musicMgr, "PlayGameOverTrack", 0), playNamed, "gameOverTrack", false, false, true, true);
+        HookPlayNamed(GetMethod(musicMgr, "PlayTrack2", 0), playNamed, "track2", true, true, false, false);
+        HookPlayNamed(GetMethod(musicMgr, "PlayTrack3", 0), playNamed, "track3", true, true, false, false);
+        HookPlayNamed(GetMethod(musicMgr, "PlayNewsTrack", 0), playNamed, "newsTrack", true, true, false, false);
+        HookPlayNamed(GetMethod(musicMgr, "PlayBossTrack", 0), playNamed, "boss", true, true, false, false);
+        HookPlayNamed(GetMethod(musicMgr, "PlayStoryTrack", 0), playNamed, "storyTrack", false, false, false, false);
+        HookStopNamed(GetMethod(musicMgr, "StopStoryTrack", 0), stopNamed, "storyTrack");
+
+        // Also redirect StageManager.LoadStage's direct `MusicManager.bonusTrack.Stop()` to `MusicManager.StopBonusStageTrack()`
+        var stageMgr = GetType("TerrorOfHemasaurus.StageManager");
+        var loadStage = GetMethod(stageMgr, "LoadStage", 1);
+        {
+            var bonusField = musicMgr.Fields.First(f => f.Name == "bonusTrack");
+            var stopBonus = GetMethod(musicMgr, "StopBonusStageTrack", 0);
+            var instrs = loadStage.Body.Instructions;
+            for (int i = 0; i + 1 < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Ldsfld && instrs[i].Operand is FieldReference fr && fr.Name == bonusField.Name &&
+                    instrs[i + 1].OpCode == OpCodes.Callvirt && instrs[i + 1].Operand is MethodReference mr && mr.Name == "Stop")
+                {
+                    instrs[i].OpCode = OpCodes.Call;
+                    instrs[i].Operand = stopBonus;
+                    instrs[i + 1].OpCode = OpCodes.Nop;
+                    instrs[i + 1].Operand = null;
+                    break;
+                }
+            }
+        }
+        Console.WriteLine("[Patch 5] LazyMusic on-demand audio loader hooked cleanly");
+
+        // ------------------------------------------------------------
+        // 6. QA-only hooks (OFF by default unless TOH_QA_* env is set)
+        // ------------------------------------------------------------
+        var progData = GetType("TerrorOfHemasaurus.ProgressionData");
+        var isUnlocked = GetMethod(progData, "IsStageUnlocked", 1);
+        {
+            var il = isUnlocked.Body.GetILProcessor();
+            var origFirst = isUnlocked.Body.Instructions[0];
+            var qaUnlock = ImportHelper("TohPortHelper.PortPatches", "ShouldQaUnlockAll", 0);
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, qaUnlock));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldc_I4_1));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+        }
+
+        var game1Update = GetMethod(game1, "Update", 1);
+        {
+            var qaUpdate = ImportHelper("TohPortHelper.QaHarness", "OnUpdate", 1);
+            InsertBeforeAllRetsSafe(game1Update,
+                Instruction.Create(OpCodes.Ldarg_1),
+                Instruction.Create(OpCodes.Call, qaUpdate));
+        }
+        Console.WriteLine("[Patch 6] QA + runtime tuning hooks applied");
+
+        // ------------------------------------------------------------
+        // 7. Off-screen Building Draw Culling in WorldManager.Draw
+        // ------------------------------------------------------------
+        PatchWorldManagerBuildingCull(mod, ImportHelper("TohPortHelper.PortPatches", "IsBuildingOffscreen", 4));
+        Console.WriteLine("[Patch 7] Off-screen building draw culling applied in WorldManager.Draw");
+
+        Directory.CreateDirectory(Path.GetDirectoryName(outputExe)!);
+        asm.Write(outputExe);
+        Console.WriteLine("Wrote patched assembly -> " + outputExe);
+        return 0;
+    }
+
+    private static void PatchMonoGameToGles3(string inputDll, string outputDll)
+    {
+        var resolver = new DefaultAssemblyResolver();
+        resolver.AddSearchDirectory(Path.GetDirectoryName(inputDll));
+
+        using var asm = AssemblyDefinition.ReadAssembly(inputDll, new ReaderParameters { AssemblyResolver = resolver, ReadWrite = false });
+        var mod = asm.MainModule;
+
+        // 1. GraphicsDeviceManager.PlatformInitialize: request OpenGL ES 3.0 instead of Desktop GL 2.1
+        var gdm = mod.GetType("Microsoft.Xna.Framework.GraphicsDeviceManager")
+                  ?? throw new Exception("GraphicsDeviceManager not found");
+        var platInit = gdm.Methods.First(m => m.Name == "PlatformInitialize");
+        {
+            var instrs = platInit.Body.Instructions;
+            var il = platInit.Body.GetILProcessor();
+            MethodReference setAttrRef = null;
+            Instruction majorCall = null;
+            for (int i = 0; i + 2 < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Ldc_I4_S && Convert.ToInt32(instrs[i].Operand) == 17 && // ContextMajorVersion
+                    instrs[i + 2].OpCode == OpCodes.Call && instrs[i + 2].Operand is MethodReference mr && mr.Name == "SetAttribute")
+                {
+                    setAttrRef = mr;
+                    majorCall = instrs[i];
+                    // Change major version 2 -> 3
+                    instrs[i + 1].OpCode = OpCodes.Ldc_I4_3;
+                    instrs[i + 1].Operand = null;
+                }
+                else if (instrs[i].OpCode == OpCodes.Ldc_I4_S && Convert.ToInt32(instrs[i].Operand) == 18 && // ContextMinorVersion
+                         instrs[i + 2].OpCode == OpCodes.Call && instrs[i + 2].Operand is MethodReference mr2 && mr2.Name == "SetAttribute")
+                {
+                    // Change minor version 1 -> 0
+                    instrs[i + 1].OpCode = OpCodes.Ldc_I4_0;
+                    instrs[i + 1].Operand = null;
+                }
+            }
+            if (setAttrRef == null || majorCall == null)
+                throw new Exception("Could not locate SDL GL ContextMajorVersion SetAttribute in GraphicsDeviceManager.PlatformInitialize");
+
+            // Insert Sdl.GL.SetAttribute(ContextProfileMAsl=21, SDL_GL_CONTEXT_PROFILE_ES=4)
+            il.InsertBefore(majorCall, Instruction.Create(OpCodes.Ldc_I4_S, (sbyte)21));
+            il.InsertBefore(majorCall, Instruction.Create(OpCodes.Ldc_I4_4));
+            il.InsertBefore(majorCall, Instruction.Create(OpCodes.Call, setAttrRef));
+            if (setAttrRef.ReturnType.FullName != "System.Void")
+                il.InsertBefore(majorCall, Instruction.Create(OpCodes.Pop));
+        }
+
+        // 2. MonoGame.OpenGL.GL.LoadPlatformEntryPoints(): BoundApi = RenderApi.ES (12448)
+        var glType = mod.GetType("MonoGame.OpenGL.GL") ?? throw new Exception("MonoGame.OpenGL.GL not found");
+        var loadPlat = glType.Methods.First(m => m.Name == "LoadPlatformEntryPoints");
+        {
+            bool patchedApi = false;
+            foreach (var ins in loadPlat.Body.Instructions)
+            {
+                if (ins.OpCode == OpCodes.Ldc_I4 && Convert.ToInt32(ins.Operand) == 12450)
+                {
+                    ins.Operand = 12448; // RenderApi.ES
+                    patchedApi = true;
+                }
+            }
+            if (!patchedApi) throw new Exception("Could not patch BoundApi = RenderApi.ES");
+        }
+
+        // 3. GraphicsDevice.PlatformSetup(): handle "OpenGL ES 3.x" version string (fallback in catch -> 3.0 instead of 1.1)
+        var gdType = mod.GetType("Microsoft.Xna.Framework.Graphics.GraphicsDevice")
+                     ?? throw new Exception("GraphicsDevice not found");
+        var platSetup = gdType.Methods.First(m => m.Name == "PlatformSetup");
+        {
+            var instrs = platSetup.Body.Instructions;
+            var majorField = gdType.Fields.First(f => f.Name == "glMajorVersion");
+            var minorField = gdType.Fields.First(f => f.Name == "glMinorVersion");
+            bool patchedMajor = false, patchedMinor = false;
+            for (int i = 1; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Stfld && instrs[i].Operand is FieldReference fr)
+                {
+                    if (fr.Name == majorField.Name && instrs[i - 1].OpCode == OpCodes.Ldc_I4_1)
+                    {
+                        instrs[i - 1].OpCode = OpCodes.Ldc_I4_3;
+                        patchedMajor = true;
+                    }
+                    else if (fr.Name == minorField.Name && instrs[i - 1].OpCode == OpCodes.Ldc_I4_1)
+                    {
+                        instrs[i - 1].OpCode = OpCodes.Ldc_I4_0;
+                        patchedMinor = true;
+                    }
+                }
+            }
+            if (!patchedMajor || !patchedMinor)
+                throw new Exception("Could not patch OpenGL ES 3.0 version fallback in GraphicsDevice.PlatformSetup");
+        }
+
+        // 4. RasterizerState.PlatformApplyState(): skip GL.PolygonMode (not present in OpenGL ES)
+        var rastType = mod.GetType("Microsoft.Xna.Framework.Graphics.RasterizerState")
+                       ?? throw new Exception("RasterizerState not found");
+        var applyState = rastType.Methods.First(m => m.Name == "PlatformApplyState");
+        {
+            var instrs = applyState.Body.Instructions;
+            var il = applyState.Body.GetILProcessor();
+            int nopped = 0;
+            for (int i = 0; i + 3 < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Ldsfld && instrs[i].Operand is FieldReference fr && fr.Name == "PolygonMode" &&
+                    instrs[i + 3].OpCode == OpCodes.Callvirt)
+                {
+                    for (int k = 0; k < 4; k++)
+                    {
+                        instrs[i + k].OpCode = OpCodes.Nop;
+                        instrs[i + k].Operand = null;
+                    }
+                    nopped++;
+                }
+            }
+            if (nopped != 2)
+                throw new Exception($"Expected to nop 2 GL.PolygonMode calls in RasterizerState.PlatformApplyState, got {nopped}");
+        }
+
+        // 5. GraphicsDevice.PlatformClear(): avoid GL.GetError or unsupported desktop calls; already uses ClearDepthf & DepthRangef.
+        Directory.CreateDirectory(Path.GetDirectoryName(outputDll)!);
+        asm.Write(outputDll);
+        Console.WriteLine("[MonoGame GLES3] Patched MonoGame.Framework.dll -> native OpenGL ES 3.0 (zero gl4es!) -> " + outputDll);
+    }
+
+    private static void InsertBeforeAllRetsSafe(MethodDefinition m, params Instruction[] toInsert)
+    {
+        // Mutates each Ret instruction in-place into toInsert[0] so all incoming branch/leave targets
+        // land cleanly on our inserted code before returning.
+        var il = m.Body.GetILProcessor();
+        var rets = m.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList();
+        foreach (var ret in rets)
+        {
+            ret.OpCode = toInsert[0].OpCode;
+            ret.Operand = toInsert[0].Operand;
+            var cursor = ret;
+            for (int i = 1; i < toInsert.Length; i++)
+            {
+                var clone = Instruction.Create(OpCodes.Nop);
+                clone.OpCode = toInsert[i].OpCode;
+                clone.Operand = toInsert[i].Operand;
+                il.InsertAfter(cursor, clone);
+                cursor = clone;
+            }
+            il.InsertAfter(cursor, Instruction.Create(OpCodes.Ret));
+        }
+    }
+
+    private static void ReplaceWithVoidRet(MethodDefinition m)
+    {
+        m.Body.Instructions.Clear();
+        m.Body.ExceptionHandlers.Clear();
+        m.Body.Variables.Clear();
+        m.Body.GetILProcessor().Append(Instruction.Create(OpCodes.Ret));
+    }
+
+    private static void ReplaceWithBoolRet(MethodDefinition m, bool value)
+    {
+        m.Body.Instructions.Clear();
+        m.Body.ExceptionHandlers.Clear();
+        m.Body.Variables.Clear();
+        var il = m.Body.GetILProcessor();
+        il.Append(Instruction.Create(value ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+        il.Append(Instruction.Create(OpCodes.Ret));
+    }
+
+    private static void HookBoolPrefix(MethodDefinition m, MethodReference helper)
+    {
+        var il = m.Body.GetILProcessor();
+        var origFirst = m.Body.Instructions[0];
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, helper));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+    }
+
+    private static void HookBoolPrefix1Arg(MethodDefinition m, MethodReference helper)
+    {
+        var il = m.Body.GetILProcessor();
+        var origFirst = m.Body.Instructions[0];
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, helper));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+    }
+
+    private static void HookPlayNamed(MethodDefinition m, MethodReference helper, string fieldName, bool setCurrent, bool resetFader, bool stopPrev, bool skipIfCurrent)
+    {
+        var il = m.Body.GetILProcessor();
+        var origFirst = m.Body.Instructions[0];
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldstr, fieldName));
+        il.InsertBefore(origFirst, Instruction.Create(setCurrent ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+        il.InsertBefore(origFirst, Instruction.Create(resetFader ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+        il.InsertBefore(origFirst, Instruction.Create(stopPrev ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+        il.InsertBefore(origFirst, Instruction.Create(skipIfCurrent ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, helper));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+    }
+
+    private static void HookStopNamed(MethodDefinition m, MethodReference helper, string fieldName)
+    {
+        var il = m.Body.GetILProcessor();
+        var origFirst = m.Body.Instructions[0];
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldstr, fieldName));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, helper));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+    }
+
+    private static void PatchStoryBloomDraw(ModuleDefinition mod, TypeDefinition game1, MethodDefinition drawMethod)
+    {
+        // Find the existing SpriteBatch.Draw(Texture2D, Rectangle, Color) call and Rectangle..ctor
+        // used in PlayingGame/Menu right above Story mode, then rewrite Story's
+        // spriteBatch.Draw(bloom, new Vector2(0f, 0f), Color.White) to use Rectangle(0,0,w,h).
+        var instrs = drawMethod.Body.Instructions;
+        MethodReference drawRectRef = null;
+        MethodReference rectCtorRef = null;
+        MethodReference getBackW = null;
+        MethodReference getBackH = null;
+        var graphicsFieldDef = game1.Fields.First(f => f.Name == "graphics");
+        var bloomFieldDef = game1.Fields.First(f => f.Name == "bloom");
+        FieldReference graphicsField = graphicsFieldDef;
+        FieldReference bloomField = bloomFieldDef;
+
+        foreach (var ins in instrs)
+        {
+            if (ins.Operand is MethodReference mr)
+            {
+                if (mr.Name == "Draw" && mr.Parameters.Count == 3 &&
+                    mr.Parameters[1].ParameterType.Name == "Rectangle")
+                    drawRectRef = mr;
+                else if (mr.Name == ".ctor" && mr.DeclaringType.Name == "Rectangle" && mr.Parameters.Count == 4)
+                    rectCtorRef = mr;
+                else if (mr.Name == "get_PreferredBackBufferWidth")
+                    getBackW = mr;
+                else if (mr.Name == "get_PreferredBackBufferHeight")
+                    getBackH = mr;
+            }
+        }
+
+        if (drawRectRef == null || rectCtorRef == null || getBackW == null || getBackH == null)
+            throw new Exception("Could not locate SpriteBatch.Draw(Texture2D, Rectangle, Color) references in Game1.Draw");
+
+        int patched = 0;
+        var il = drawMethod.Body.GetILProcessor();
+        for (int i = 0; i + 5 < instrs.Count; i++)
+        {
+            // Pattern: (ldsfld|ldfld) bloom; ldc.r4 0; ldc.r4 0; newobj Vector2..ctor; call Color.get_White; callvirt SpriteBatch.Draw(Tex, Vec2, Color)
+            if ((instrs[i].OpCode == OpCodes.Ldsfld || instrs[i].OpCode == OpCodes.Ldfld) &&
+                instrs[i].Operand is FieldReference fr && fr.Name == bloomField.Name &&
+                instrs[i + 1].OpCode == OpCodes.Ldc_R4 &&
+                instrs[i + 2].OpCode == OpCodes.Ldc_R4 &&
+                instrs[i + 3].OpCode == OpCodes.Newobj &&
+                instrs[i + 3].Operand is MethodReference v2 && v2.DeclaringType.Name == "Vector2" &&
+                instrs[i + 5].OpCode == OpCodes.Callvirt &&
+                instrs[i + 5].Operand is MethodReference dmr && dmr.Name == "Draw" && dmr.Parameters[1].ParameterType.Name == "Vector2")
+            {
+                var vec0 = instrs[i + 1];
+                var vec1 = instrs[i + 2];
+                var vecCtor = instrs[i + 3];
+                var drawCall = instrs[i + 5];
+
+                il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldc_I4_0));
+                il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldc_I4_0));
+                if (graphicsFieldDef.IsStatic)
+                {
+                    il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldsfld, graphicsField));
+                }
+                else
+                {
+                    il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldarg_0));
+                    il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldfld, graphicsField));
+                }
+                il.InsertBefore(vec0, Instruction.Create(OpCodes.Callvirt, getBackW));
+                if (graphicsFieldDef.IsStatic)
+                {
+                    il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldsfld, graphicsField));
+                }
+                else
+                {
+                    il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldarg_0));
+                    il.InsertBefore(vec0, Instruction.Create(OpCodes.Ldfld, graphicsField));
+                }
+                il.InsertBefore(vec0, Instruction.Create(OpCodes.Callvirt, getBackH));
+                il.InsertBefore(vec0, Instruction.Create(OpCodes.Newobj, rectCtorRef));
+
+                il.Remove(vec0);
+                il.Remove(vec1);
+                il.Remove(vecCtor);
+                drawCall.Operand = drawRectRef;
+                patched++;
+                break;
+            }
+        }
+        if (patched != 1)
+            throw new Exception($"Expected to patch 1 Story bloom draw call in Game1.Draw, patched {patched}");
+    }
+
+    private static void PatchWorldManagerBuildingCull(ModuleDefinition mod, MethodReference isOffscreenHelper)
+    {
+        var wmType = mod.GetType("TerrorOfHemasaurus.WorldManager") ?? throw new Exception("WorldManager not found");
+        var bldgType = mod.GetType("TerrorOfHemasaurus.Building") ?? throw new Exception("Building not found");
+        var camType = mod.GetType("TerrorOfHemasaurus.Camera") ?? throw new Exception("Camera not found");
+        var overlayType = mod.GetType("TerrorOfHemasaurus.Overlay") ?? throw new Exception("Overlay not found");
+
+        var drawMethod = wmType.Methods.First(m => m.Name == "Draw" && m.Parameters.Count == 1);
+        var fXPos = bldgType.Fields.First(f => f.Name == "xPos");
+        var fBlockWidth = bldgType.Fields.First(f => f.Name == "BlockWidth");
+        var fCamPos = camType.Fields.First(f => f.Name == "position");
+        var fScreenCenter = camType.Fields.First(f => f.Name == "ScreenCenter");
+        var fPixelWidth = overlayType.Fields.First(f => f.Name == "PixelWidth");
+        var vec2Type = fCamPos.FieldType.Resolve();
+        var fVecX = mod.ImportReference(vec2Type.Fields.First(f => f.Name == "X"));
+
+        var instrs = drawMethod.Body.Instructions;
+        var il = drawMethod.Body.GetILProcessor();
+
+        // Locate the second foreach (Building building2 in Builder.buildings) loop:
+        // Look for: call Enumerator::get_Current -> stloc V_bldg -> ldloc V_bldg -> ldfld Building::blocks
+        int blocksIdx = -1;
+        for (int i = 2; i < instrs.Count; i++)
+        {
+            if (instrs[i].OpCode == OpCodes.Ldfld && instrs[i].Operand is FieldReference fr &&
+                fr.DeclaringType.Name == "Building" && fr.Name == "blocks")
+            {
+                blocksIdx = i;
+                break;
+            }
+        }
+        if (blocksIdx < 0)
+            throw new Exception("Could not find Building::blocks in WorldManager.Draw");
+
+        Instruction ldfldBlocks = instrs[blocksIdx];
+
+        // Find the matching outer loop continuation label:
+        // After the inner try/finally (for blocks enumerator), the next instruction is
+        // ldloca <outerEnum>; call Enumerator<Building>::MoveNext; brtrue <loopStart>.
+        Instruction outerMoveNextStart = null;
+        for (int i = blocksIdx + 1; i + 1 < instrs.Count; i++)
+        {
+            if ((instrs[i].OpCode == OpCodes.Ldloca || instrs[i].OpCode == OpCodes.Ldloca_S) &&
+                instrs[i + 1].OpCode == OpCodes.Call &&
+                instrs[i + 1].Operand is MethodReference mr &&
+                mr.Name == "MoveNext" &&
+                mr.DeclaringType.FullName.Contains("<TerrorOfHemasaurus.Building>"))
+            {
+                outerMoveNextStart = instrs[i];
+                break;
+            }
+        }
+        if (outerMoveNextStart == null)
+            throw new Exception("Could not find outer Building Enumerator::MoveNext in WorldManager.Draw");
+
+        // Stack right before `ldfld Building::blocks` has `[Building]`.
+        // Store it into a local, check IsBuildingOffscreen(...), jump to outer MoveNext if offscreen,
+        // otherwise push Building back onto the stack for `ldfld Building::blocks`.
+        var bldgLocal = new VariableDefinition(bldgType);
+        drawMethod.Body.Variables.Add(bldgLocal);
+        drawMethod.Body.InitLocals = true;
+
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Stloc, bldgLocal));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldloc, bldgLocal));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldfld, fXPos));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldloc, bldgLocal));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldfld, fBlockWidth));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldsflda, fCamPos));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldfld, fVecX));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldsflda, fScreenCenter));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldfld, fVecX));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Add));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldsfld, fPixelWidth));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Call, isOffscreenHelper));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Brtrue, outerMoveNextStart));
+        il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldloc, bldgLocal));
+    }
+}

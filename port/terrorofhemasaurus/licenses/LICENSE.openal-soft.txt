@@ -1,0 +1,2 @@
+OpenAL Soft (https://github.com/kcat/openal-soft)
+Licensed under the GNU Lesser General Public License v2.0 (LGPL-2.0-or-later).

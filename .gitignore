@@ -1,0 +1,23 @@
+# Build artifacts and release archives
+out/
+build/
+*.zip
+*.tar.gz
+*.log
+.DS_Store
+
+# .NET build intermediates
+tools/*/bin/
+tools/*/obj/
+
+# Never commit copyrighted Steam game files or derived game assemblies / AOT .so
+port/terrorofhemasaurus/gamedata/*.exe
+port/terrorofhemasaurus/gamedata/*.exe.so
+port/terrorofhemasaurus/gamedata/*.dll
+port/terrorofhemasaurus/gamedata/*.dll.so
+port/terrorofhemasaurus/gamedata/Content/
+port/terrorofhemasaurus/gamedata/Stages/
+port/terrorofhemasaurus/gamedata/Story/
+port/terrorofhemasaurus/gamedata/Text/
+port/terrorofhemasaurus/savedata/
+port/terrorofhemasaurus/log.txt
