@@ -16,6 +16,9 @@ namespace TohPortHelper
 
         private static bool _runtimeTuned;
         private static bool _physicsTuned;
+        private static int _adaptTick;
+        private static int _adaptVel = 8;
+        private static int _adaptPos = 3;
         private static Game _gameInstance;
         private static FieldInfo _fWorldTimer;
         private static bool _inSettlingMode;
@@ -134,7 +137,58 @@ namespace TohPortHelper
                     }
                     if (PortConfig.PhysicsPosIter > 0)
                         Settings.PositionIterations = PortConfig.PhysicsPosIter;
+                    _adaptVel = Settings.VelocityIterations;
+                    _adaptPos = Settings.PositionIterations;
                     Console.WriteLine($"[PortMaster] Physics tuned: CCD={Settings.ContinuousPhysics} VelIter={Settings.VelocityIterations} PosIter={Settings.PositionIterations}");
+                }
+            }
+
+            // Adaptive solver iterations during heavy tall-building collapses:
+            // Keeps stock 8/3 during initial settling (WorldTimer < 6s) and standing gameplay,
+            // and scales down dynamically ONLY when dozens of blocks wake up in an active collapse.
+            if (_physicsTuned && PortConfig.OptAdaptivePhysics &&
+                PortConfig.PhysicsVelIter == 0 && PortConfig.PhysicsPosIter == 0 &&
+                (++_adaptTick & 3) == 0)
+            {
+                World w = GetWorld();
+                if (w != null && _fWorldTimer != null)
+                {
+                    float wt = (float)_fWorldTimer.GetValue(null);
+                    int targetVel = _adaptVel;
+                    int targetPos = _adaptPos;
+                    if (wt < 6.0f)
+                    {
+                        targetVel = 8;
+                        targetPos = 3;
+                    }
+                    else
+                    {
+                        int awake = 0;
+                        var bodies = w.BodyList;
+                        for (int i = 0; i < bodies.Count; i++)
+                            if (bodies[i].Awake) awake++;
+
+                        if (PortConfig.IsLowRam)
+                        {
+                            if (awake >= 60) { targetVel = 2; targetPos = 1; }
+                            else if (awake >= 30 || (_adaptVel == 2 && awake >= 42)) { targetVel = 3; targetPos = 2; }
+                            else if (awake < 25) { targetVel = 8; targetPos = 3; }
+                        }
+                        else
+                        {
+                            if (awake >= 90) { targetVel = 4; targetPos = 2; }
+                            else if (awake < 70) { targetVel = 8; targetPos = 3; }
+                        }
+                    }
+
+                    if (targetVel != _adaptVel || targetPos != _adaptPos)
+                    {
+                        _adaptVel = targetVel;
+                        _adaptPos = targetPos;
+                        Settings.VelocityIterations = targetVel;
+                        Settings.TOIVelocityIterations = targetVel;
+                        Settings.PositionIterations = targetPos;
+                    }
                 }
             }
         }
@@ -203,10 +257,16 @@ namespace TohPortHelper
                 int hT = _fPHighTop != null ? Convert.ToInt32(_fPHighTop.GetValue(null)) : 0;
                 int civs = _fCivCount != null ? Convert.ToInt32(_fCivCount.GetValue(null)) : 0;
                 int enms = _fEnemyCount != null ? Convert.ToInt32(_fEnemyCount.GetValue(null)) : 0;
+                double drawAvgMs = PortPatches.DrawFramesAccum > 0
+                    ? (PortPatches.DrawTicksAccum * ticksToMs) / PortPatches.DrawFramesAccum
+                    : 0.0;
+                int drawCnt = PortPatches.DrawFramesAccum;
+                PortPatches.DrawTicksAccum = 0;
+                PortPatches.DrawFramesAccum = 0;
                 Console.WriteLine(
-                    $"[TOH_PROF] draw_fps={gameFps} upd_hz={updHz:F1} " +
+                    $"[TOH_PROF] draw_hz={drawCnt} draw_ms={drawAvgMs:F1} upd_hz={updHz:F1} " +
                     $"step_ms={w.UpdateTime * ticksToMs:F2} " +
-                    $"(con={w.ContactsUpdateTime * ticksToMs:F2} solve={w.SolveUpdateTime * ticksToMs:F2}) " +
+                    $"(con={w.ContactsUpdateTime * ticksToMs:F2} solve={w.SolveUpdateTime * ticksToMs:F2} iter={Settings.VelocityIterations}/{Settings.PositionIterations}) " +
                     $"p_ms/s=(upd={pUpdMs:F0} draw={pDrawMs:F0} light={pLightMs:F0}) p_hi=({hN},{hF},{hT}) " +
                     $"bodies={bodies.Count} awake={awake} civs={civs} enms={enms}");
             }

@@ -268,6 +268,23 @@ internal static class Program
         PatchPeopleManagerZeroAllocSort(mod);
         Console.WriteLine("[Patch 10] Zero-allocation in-place Y-sort applied in PeopleManager.Update");
 
+        var optDistField = mod.ImportReference(
+            helperMod.GetType("TohPortHelper.PortConfig")!.Fields.First(f => f.Name == "OptDistortionSkip"));
+        PatchGame1DistortionSkip(mod, optDistField);
+        Console.WriteLine("[Patch 11] Idle distortionTarget + combinedTarget2 FBO pass skip applied in Game1.Draw");
+
+        PatchAudioFloodThrottle(mod, ImportHelper("TohPortHelper.PortPatches", "CanPlaySfx", 2));
+        Console.WriteLine("[Patch 12] Explosion & scream SFX flood throttle applied in AudioManager");
+
+        PatchExtraCullingAndZeroAlloc(mod, ImportHelper("TohPortHelper.PortPatches", "IsPointOffscreenX", 3));
+        Console.WriteLine("[Patch 13] Tile, People, Sleeping-Ambient culling + zero-alloc Monster sort applied");
+
+        PatchDrawProfileHook(
+            mod,
+            ImportHelper("TohPortHelper.PortPatches", "BeginProfileSample", 0),
+            ImportHelper("TohPortHelper.PortPatches", "EndDrawSample", 1));
+        Console.WriteLine("[Patch 14] Lightweight Draw profiler hook applied (active only with TOH_PROFILE=1)");
+
         Directory.CreateDirectory(Path.GetDirectoryName(outputExe)!);
         asm.Write(outputExe);
         Console.WriteLine("Wrote patched assembly -> " + outputExe);
@@ -955,5 +972,503 @@ internal static class Program
         }
         if (replaced == 0)
             throw new Exception("Could not locate personList.OrderBy(...).ToList() in PeopleManager");
+    }
+
+    private static void ExpandShortBranches(MethodBody body)
+    {
+        foreach (var ins in body.Instructions)
+        {
+            if (ins.OpCode == OpCodes.Br_S) ins.OpCode = OpCodes.Br;
+            else if (ins.OpCode == OpCodes.Brfalse_S) ins.OpCode = OpCodes.Brfalse;
+            else if (ins.OpCode == OpCodes.Brtrue_S) ins.OpCode = OpCodes.Brtrue;
+            else if (ins.OpCode == OpCodes.Beq_S) ins.OpCode = OpCodes.Beq;
+            else if (ins.OpCode == OpCodes.Bne_Un_S) ins.OpCode = OpCodes.Bne_Un;
+            else if (ins.OpCode == OpCodes.Bge_S) ins.OpCode = OpCodes.Bge;
+            else if (ins.OpCode == OpCodes.Bge_Un_S) ins.OpCode = OpCodes.Bge_Un;
+            else if (ins.OpCode == OpCodes.Bgt_S) ins.OpCode = OpCodes.Bgt;
+            else if (ins.OpCode == OpCodes.Bgt_Un_S) ins.OpCode = OpCodes.Bgt_Un;
+            else if (ins.OpCode == OpCodes.Ble_S) ins.OpCode = OpCodes.Ble;
+            else if (ins.OpCode == OpCodes.Ble_Un_S) ins.OpCode = OpCodes.Ble_Un;
+            else if (ins.OpCode == OpCodes.Blt_S) ins.OpCode = OpCodes.Blt;
+            else if (ins.OpCode == OpCodes.Blt_Un_S) ins.OpCode = OpCodes.Blt_Un;
+            else if (ins.OpCode == OpCodes.Leave_S) ins.OpCode = OpCodes.Leave;
+        }
+    }
+
+    private static void PatchGame1DistortionSkip(ModuleDefinition mod, FieldReference optDistField)
+    {
+        var distMgr = mod.GetType("TerrorOfHemasaurus.DistortionManager") ?? throw new Exception("DistortionManager not found");
+        var distEmit = mod.GetType("TerrorOfHemasaurus.DistortionEmitter") ?? throw new Exception("DistortionEmitter not found");
+        var effMgr = mod.GetType("TerrorOfHemasaurus.EffectManager") ?? throw new Exception("EffectManager not found");
+        var partMgr = mod.GetType("TerrorOfHemasaurus.ParticleManager") ?? throw new Exception("ParticleManager not found");
+        var game1 = mod.GetType("TerrorOfHemasaurus.Game1") ?? throw new Exception("Game1 not found");
+
+        var fRenderDist = distMgr.Fields.First(f => f.Name == "RenderDistortion");
+        var fDistortions = distMgr.Fields.First(f => f.Name == "distortions");
+        var fEmitActive = distEmit.Fields.First(f => f.Name == "active");
+        var fRain = effMgr.Fields.First(f => f.Name == "rainParticles");
+        var fHighDist = partMgr.Fields.First(f => f.Name == "highestEnabledIndexDistortion");
+
+        MethodReference MakeGenericListMethod(FieldDefinition listField, string methodName, int paramCount)
+        {
+            var git = (GenericInstanceType)listField.FieldType;
+            var md = git.Resolve().Methods.First(m => m.Name == methodName && m.Parameters.Count == paramCount);
+            var mr = new MethodReference(md.Name, md.ReturnType, git)
+            {
+                HasThis = md.HasThis,
+                ExplicitThis = md.ExplicitThis,
+                CallingConvention = md.CallingConvention
+            };
+            foreach (var p in md.Parameters)
+                mr.Parameters.Add(new ParameterDefinition(p.ParameterType));
+            return mod.ImportReference(mr);
+        }
+
+        var mRainCount = MakeGenericListMethod(fRain, "get_Count", 0);
+        var mDistCount = MakeGenericListMethod(fDistortions, "get_Count", 0);
+        var mDistItem = MakeGenericListMethod(fDistortions, "get_Item", 1);
+
+        // Emit native zero-reflection DistortionManager.HasActiveDistortion() -> bool
+        var hasDistMethod = new MethodDefinition(
+            "HasActiveDistortion",
+            MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Boolean);
+        distMgr.Methods.Add(hasDistMethod);
+
+        var vList = new VariableDefinition(fDistortions.FieldType);
+        var vCount = new VariableDefinition(mod.TypeSystem.Int32);
+        var vI = new VariableDefinition(mod.TypeSystem.Int32);
+        hasDistMethod.Body.Variables.Add(vList);
+        hasDistMethod.Body.Variables.Add(vCount);
+        hasDistMethod.Body.Variables.Add(vI);
+        hasDistMethod.Body.InitLocals = true;
+
+        var dil = hasDistMethod.Body.GetILProcessor();
+        var lblRetTrue = Instruction.Create(OpCodes.Ldc_I4_1);
+        var lblRetFalse = Instruction.Create(OpCodes.Ldc_I4_0);
+        var lblLoopCond = Instruction.Create(OpCodes.Ldloc, vI);
+        var lblLoopBody = Instruction.Create(OpCodes.Ldloc, vList);
+
+        // if (!PortConfig.OptDistortionSkip) return true;
+        dil.Append(Instruction.Create(OpCodes.Ldsfld, optDistField));
+        dil.Append(Instruction.Create(OpCodes.Brfalse, lblRetTrue));
+
+        // if (EffectManager.rainParticles.Count > 0) return true;
+        dil.Append(Instruction.Create(OpCodes.Ldsfld, fRain));
+        dil.Append(Instruction.Create(OpCodes.Callvirt, mRainCount));
+        dil.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+        dil.Append(Instruction.Create(OpCodes.Bgt, lblRetTrue));
+
+        // if (!DistortionManager.RenderDistortion) return false;
+        dil.Append(Instruction.Create(OpCodes.Ldsfld, fRenderDist));
+        dil.Append(Instruction.Create(OpCodes.Brfalse, lblRetFalse));
+
+        // if (ParticleManager.highestEnabledIndexDistortion > 1) return true;
+        dil.Append(Instruction.Create(OpCodes.Ldsfld, fHighDist));
+        dil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        dil.Append(Instruction.Create(OpCodes.Bgt, lblRetTrue));
+
+        // list = distortions; count = list.Count; i = 0; goto cond;
+        dil.Append(Instruction.Create(OpCodes.Ldsfld, fDistortions));
+        dil.Append(Instruction.Create(OpCodes.Stloc, vList));
+        dil.Append(Instruction.Create(OpCodes.Ldloc, vList));
+        dil.Append(Instruction.Create(OpCodes.Callvirt, mDistCount));
+        dil.Append(Instruction.Create(OpCodes.Stloc, vCount));
+        dil.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+        dil.Append(Instruction.Create(OpCodes.Stloc, vI));
+        dil.Append(Instruction.Create(OpCodes.Br, lblLoopCond));
+
+        // body: if (list[i].active) return true; i++;
+        dil.Append(lblLoopBody);
+        dil.Append(Instruction.Create(OpCodes.Ldloc, vI));
+        dil.Append(Instruction.Create(OpCodes.Callvirt, mDistItem));
+        dil.Append(Instruction.Create(OpCodes.Ldfld, fEmitActive));
+        dil.Append(Instruction.Create(OpCodes.Brtrue, lblRetTrue));
+        dil.Append(Instruction.Create(OpCodes.Ldloc, vI));
+        dil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        dil.Append(Instruction.Create(OpCodes.Add));
+        dil.Append(Instruction.Create(OpCodes.Stloc, vI));
+
+        // cond: if (i < count) goto body;
+        dil.Append(lblLoopCond);
+        dil.Append(Instruction.Create(OpCodes.Ldloc, vCount));
+        dil.Append(Instruction.Create(OpCodes.Blt, lblLoopBody));
+
+        dil.Append(lblRetFalse);
+        dil.Append(Instruction.Create(OpCodes.Ret));
+        dil.Append(lblRetTrue);
+        dil.Append(Instruction.Create(OpCodes.Ret));
+
+        // Now patch Game1.Draw (GameState.PlayingGame branch):
+        var draw = game1.Methods.First(m => m.Name == "Draw" && m.Parameters.Count == 1);
+        ExpandShortBranches(draw.Body);
+        var instrs = draw.Body.Instructions;
+        var il = draw.Body.GetILProcessor();
+
+        var fCombined = game1.Fields.First(f => f.Name == "combinedTarget");
+        var fCombined2 = game1.Fields.First(f => f.Name == "combinedTarget2");
+
+        // Locate the PlayingGame FBO chain:
+        // 1) ldarg.0; call get_GraphicsDevice; ldsfld distortionTarget; callvirt SetRenderTarget
+        // 2) ldarg.0; call get_GraphicsDevice; ldsfld combinedTarget;   callvirt SetRenderTarget
+        // 3) ldarg.0; call get_GraphicsDevice; ldsfld combinedTarget2;  callvirt SetRenderTarget
+        // 4) ldarg.0; call get_GraphicsDevice; ldnull;                  callvirt SetRenderTarget
+        // 5) ldsfld combinedTarget2 (first load after step 4, inside spriteBatch.Draw)
+        int idxDistRt = -1, idxCombRt = -1, idxComb2Rt = -1, idxNullRt = -1, idxDrawComb2 = -1;
+        for (int i = 2; i + 1 < instrs.Count; i++)
+        {
+            if (instrs[i + 1].OpCode == OpCodes.Callvirt &&
+                instrs[i + 1].Operand is MethodReference mr && mr.Name == "SetRenderTarget" &&
+                instrs[i - 2].OpCode == OpCodes.Ldarg_0)
+            {
+                if (idxDistRt < 0 && instrs[i].OpCode == OpCodes.Ldsfld &&
+                    instrs[i].Operand is FieldReference fr1 && fr1.Name == "distortionTarget")
+                {
+                    idxDistRt = i - 2;
+                }
+                else if (idxDistRt >= 0 && idxCombRt < 0 && instrs[i].OpCode == OpCodes.Ldsfld &&
+                    instrs[i].Operand is FieldReference fr2 && fr2.Name == "combinedTarget")
+                {
+                    idxCombRt = i - 2;
+                }
+                else if (idxCombRt >= 0 && idxComb2Rt < 0 && instrs[i].OpCode == OpCodes.Ldsfld &&
+                    instrs[i].Operand is FieldReference fr3 && fr3.Name == "combinedTarget2")
+                {
+                    idxComb2Rt = i - 2;
+                }
+                else if (idxComb2Rt >= 0 && idxNullRt < 0 && instrs[i].OpCode == OpCodes.Ldnull)
+                {
+                    idxNullRt = i - 2;
+                    break;
+                }
+            }
+        }
+        if (idxNullRt >= 0)
+        {
+            for (int i = idxNullRt + 4; i < Math.Min(instrs.Count, idxNullRt + 40); i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Ldsfld &&
+                    instrs[i].Operand is FieldReference fr && fr.Name == "combinedTarget2")
+                {
+                    idxDrawComb2 = i;
+                    break;
+                }
+            }
+        }
+        if (idxDistRt < 0 || idxCombRt < 0 || idxComb2Rt < 0 || idxNullRt < 0 || idxDrawComb2 < 0)
+            throw new Exception($"Could not locate PlayingGame distortion FBO chain in Game1.Draw ({idxDistRt},{idxCombRt},{idxComb2Rt},{idxNullRt},{idxDrawComb2})");
+
+        var vHasDist = new VariableDefinition(mod.TypeSystem.Boolean);
+        draw.Body.Variables.Add(vHasDist);
+        draw.Body.InitLocals = true;
+
+        var instDistStart = instrs[idxDistRt];
+        var instCombStart = instrs[idxCombRt];
+        var instComb2Start = instrs[idxComb2Rt];
+        var instNullStart = instrs[idxNullRt];
+        var instDrawComb2 = instrs[idxDrawComb2];
+        var instAfterDrawComb2 = instrs[idxDrawComb2 + 1];
+
+        // 1) Before SetRenderTarget(distortionTarget): vHasDist = HasActiveDistortion(); if (!vHasDist) goto instCombStart;
+        //    Redirect any existing branches targeting instDistStart to our first inserted instruction!
+        var firstDistCheck = Instruction.Create(OpCodes.Call, hasDistMethod);
+        foreach (var ins in instrs)
+        {
+            if (ins.Operand == instDistStart) ins.Operand = firstDistCheck;
+            else if (ins.Operand is Instruction[] arr)
+            {
+                for (int k = 0; k < arr.Length; k++)
+                    if (arr[k] == instDistStart) arr[k] = firstDistCheck;
+            }
+        }
+        il.InsertBefore(instDistStart, firstDistCheck);
+        il.InsertBefore(instDistStart, Instruction.Create(OpCodes.Stloc, vHasDist));
+        il.InsertBefore(instDistStart, Instruction.Create(OpCodes.Ldloc, vHasDist));
+        il.InsertBefore(instDistStart, Instruction.Create(OpCodes.Brfalse, instCombStart));
+
+        // 2) Before SetRenderTarget(combinedTarget2): if (!vHasDist) goto instNullStart;
+        var firstComb2Check = Instruction.Create(OpCodes.Ldloc, vHasDist);
+        foreach (var ins in instrs)
+        {
+            if (ins.Operand == instComb2Start) ins.Operand = firstComb2Check;
+            else if (ins.Operand is Instruction[] arr)
+            {
+                for (int k = 0; k < arr.Length; k++)
+                    if (arr[k] == instComb2Start) arr[k] = firstComb2Check;
+            }
+        }
+        il.InsertBefore(instComb2Start, firstComb2Check);
+        il.InsertBefore(instComb2Start, Instruction.Create(OpCodes.Brfalse, instNullStart));
+
+        // 3) At Draw(combinedTarget2, ...): load vHasDist ? combinedTarget2 : combinedTarget
+        var lblLoadComb2 = Instruction.Create(OpCodes.Ldsfld, fCombined2);
+        instDrawComb2.OpCode = OpCodes.Ldloc;
+        instDrawComb2.Operand = vHasDist;
+        il.InsertAfter(instDrawComb2, lblLoadComb2);
+        il.InsertBefore(lblLoadComb2, Instruction.Create(OpCodes.Brtrue, lblLoadComb2));
+        il.InsertBefore(lblLoadComb2, Instruction.Create(OpCodes.Ldsfld, fCombined));
+        il.InsertBefore(lblLoadComb2, Instruction.Create(OpCodes.Br, instAfterDrawComb2));
+    }
+
+    private static void PatchAudioFloodThrottle(ModuleDefinition mod, MethodReference canPlaySfx)
+    {
+        var audioMgr = mod.GetType("TerrorOfHemasaurus.AudioManager") ?? throw new Exception("AudioManager not found");
+        int patched = 0;
+        foreach (var m in audioMgr.Methods)
+        {
+            int bucket = -1, minMs = 0;
+            if (m.Name == "PlayRandomExplosion") { bucket = 0; minMs = 40; }
+            else if (m.Name == "PlayPeopleScream") { bucket = 1; minMs = 60; }
+            else continue;
+
+            ExpandShortBranches(m.Body);
+            var il = m.Body.GetILProcessor();
+            var origFirst = m.Body.Instructions[0];
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldc_I4, bucket));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldc_I4, minMs));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, canPlaySfx));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+            patched++;
+        }
+        if (patched < 3)
+            throw new Exception($"Expected >= 3 AudioManager throttle patches, got {patched}");
+    }
+
+    private static void PatchExtraCullingAndZeroAlloc(ModuleDefinition mod, MethodReference isOffscreenXHelper)
+    {
+        var camType = mod.GetType("TerrorOfHemasaurus.Camera") ?? throw new Exception("Camera not found");
+        var ovType = mod.GetType("TerrorOfHemasaurus.Overlay") ?? throw new Exception("Overlay not found");
+        var wmType = mod.GetType("TerrorOfHemasaurus.WorldManager") ?? throw new Exception("WorldManager not found");
+        var aoType = mod.GetType("TerrorOfHemasaurus.AmbientObject") ?? throw new Exception("AmbientObject not found");
+        var pmType = mod.GetType("TerrorOfHemasaurus.PeopleManager") ?? throw new Exception("PeopleManager not found");
+        var spriteType = mod.GetType("TerrorOfHemasaurus.Sprite") ?? throw new Exception("Sprite not found");
+        var mmType = mod.GetType("TerrorOfHemasaurus.MonsterManager") ?? throw new Exception("MonsterManager not found");
+
+        var fCamPos = camType.Fields.First(f => f.Name == "position");
+        var fScreenCenter = camType.Fields.First(f => f.Name == "ScreenCenter");
+        var fPixelWidth = ovType.Fields.First(f => f.Name == "PixelWidth");
+        var fWorldLoc = spriteType.Fields.First(f => f.Name == "worldLocation");
+        var fVecX = mod.ImportReference(fWorldLoc.FieldType.Resolve().Fields.First(f => f.Name == "X"));
+        var fWorldTimer = wmType.Fields.First(f => f.Name == "WorldTimer");
+
+        // 13a. AmbientObject.Update(GameTime): fast-skip untouched sleeping physics objects after WorldTimer > 6f
+        {
+            var aoUpd = aoType.Methods.First(m => m.Name == "Update" && m.Parameters.Count == 1);
+            ExpandShortBranches(aoUpd.Body);
+            var fExp = aoType.Fields.First(f => f.Name == "expired");
+            var fPhys = aoType.Fields.First(f => f.Name == "PhysicsEnabled");
+            var fHit = aoType.Fields.First(f => f.Name == "beenHit");
+            var fBody = aoType.Fields.First(f => f.Name == "body");
+            var getAwake = mod.ImportReference(fBody.FieldType.Resolve().Properties.First(p => p.Name == "Awake").GetMethod);
+
+            var il = aoUpd.Body.GetILProcessor();
+            var origFirst = aoUpd.Body.Instructions[0];
+            // if (!expired && PhysicsEnabled && !beenHit && WorldTimer > 6f && body != null && !body.Awake) return;
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fExp));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fPhys));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fHit));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldsfld, fWorldTimer));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldc_R4, 6.0f));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ble_Un, origFirst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fBody));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fBody));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Callvirt, getAwake));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+        }
+
+        // 13b. WorldManager.DrawBackgroundAndTiles: cull off-screen road tiles (300 draws -> ~30!)
+        {
+            var dbt = wmType.Methods.First(m => m.Name == "DrawBackgroundAndTiles" && m.Parameters.Count == 1);
+            ExpandShortBranches(dbt.Body);
+            var instrs = dbt.Body.Instructions;
+            var il = dbt.Body.GetILProcessor();
+
+            // Find the loop body start (first ldarg.0 loading spriteBatch before ldsfld Game1.tiles)
+            // and loop increment (ldloc.0; ldc.i4.1; add; stloc.0)
+            int bodyStartIdx = -1, incIdx = -1;
+            for (int i = 0; i + 1 < instrs.Count; i++)
+            {
+                if (bodyStartIdx < 0 && instrs[i].OpCode == OpCodes.Ldarg_0 &&
+                    instrs[i + 1].OpCode == OpCodes.Ldsfld &&
+                    instrs[i + 1].Operand is FieldReference fr && fr.Name == "tiles")
+                {
+                    bodyStartIdx = i;
+                }
+                if (bodyStartIdx >= 0 && i + 3 < instrs.Count &&
+                    instrs[i].OpCode == OpCodes.Ldloc_0 &&
+                    instrs[i + 1].OpCode == OpCodes.Ldc_I4_1 &&
+                    instrs[i + 2].OpCode == OpCodes.Add &&
+                    instrs[i + 3].OpCode == OpCodes.Stloc_0)
+                {
+                    incIdx = i;
+                    break;
+                }
+            }
+            if (bodyStartIdx < 0 || incIdx < 0)
+                throw new Exception($"Could not locate tile loop in DrawBackgroundAndTiles ({bodyStartIdx},{incIdx})");
+
+            var bodyStart = instrs[bodyStartIdx];
+            var incStart = instrs[incIdx];
+
+            // Compute tile world X = (float)(64 * (i - 50) + 2000) and skip if off-screen
+            var firstCheck = Instruction.Create(OpCodes.Ldc_I4_S, (sbyte)64);
+            foreach (var ins in instrs)
+            {
+                if (ins.Operand == bodyStart) ins.Operand = firstCheck;
+            }
+            il.InsertBefore(bodyStart, firstCheck);
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldloc_0));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldc_I4_S, (sbyte)50));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Sub));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Mul));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldc_I4, 2000));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Add));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Conv_R4));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldsflda, fCamPos));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldsflda, fScreenCenter));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Add));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Ldsfld, fPixelWidth));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Call, isOffscreenXHelper));
+            il.InsertBefore(bodyStart, Instruction.Create(OpCodes.Brtrue, incStart));
+        }
+
+        // 13c. PeopleManager.DrawCorpses / Draw / reDrawPeopleLayer: cull off-screen people
+        foreach (string mName in new[] { "DrawCorpses", "Draw", "reDrawPeopleLayer" })
+        {
+            var m = pmType.Methods.First(x => x.Name == mName && x.Parameters.Count == 1);
+            ExpandShortBranches(m.Body);
+            var instrs = m.Body.Instructions;
+            var il = m.Body.GetILProcessor();
+
+            // Pattern inside foreach: ldloc.1 (person); ldarg.0 (spriteBatch); callvirt Sprite::Draw
+            // Next instruction is MoveNext head (ldloca.s 0)
+            int drawCallIdx = -1, moveNextIdx = -1;
+            for (int i = 2; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Callvirt &&
+                    instrs[i].Operand is MethodReference mr && mr.Name == "Draw" &&
+                    instrs[i - 1].OpCode == OpCodes.Ldarg_0 &&
+                    instrs[i - 2].OpCode == OpCodes.Ldloc_1)
+                {
+                    drawCallIdx = i - 2;
+                    moveNextIdx = i + 1;
+                    break;
+                }
+            }
+            if (drawCallIdx < 0)
+                throw new Exception($"Could not locate person.Draw in PeopleManager.{mName}");
+
+            var targetDraw = instrs[drawCallIdx];
+            var targetSkip = instrs[moveNextIdx];
+
+            // Note: branches before targetDraw jump to targetSkip (MoveNext), so inserting right before targetDraw is safe!
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldloc_1));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldflda, fWorldLoc));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldsflda, fCamPos));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldsflda, fScreenCenter));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Add));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Ldsfld, fPixelWidth));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Call, isOffscreenXHelper));
+            il.InsertBefore(targetDraw, Instruction.Create(OpCodes.Brtrue, targetSkip));
+        }
+
+        // 13d. WorldManager.Draw: skip MonsterManager.monstersSortedDrawList.OrderBy().ToList() when Count <= 1
+        {
+            var wmDraw = wmType.Methods.First(m => m.Name == "Draw" && m.Parameters.Count == 1);
+            ExpandShortBranches(wmDraw.Body);
+            var instrs = wmDraw.Body.Instructions;
+            var il = wmDraw.Body.GetILProcessor();
+
+            var fMonstersList = mmType.Fields.First(f => f.Name == "monstersSortedDrawList");
+            var mGit = (GenericInstanceType)fMonstersList.FieldType;
+            var mGetCountDef = mGit.Resolve().Methods.First(m => m.Name == "get_Count" && m.Parameters.Count == 0);
+            var mGetCount = mod.ImportReference(new MethodReference(mGetCountDef.Name, mGetCountDef.ReturnType, mGit)
+            {
+                HasThis = true,
+                CallingConvention = mGetCountDef.CallingConvention
+            });
+
+            int startIdx = -1, endIdx = -1;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Ldsfld &&
+                    instrs[i].Operand is FieldReference fr && fr.Name == "monstersSortedDrawList")
+                {
+                    bool sawOrder = false, sawToList = false;
+                    for (int k = i + 1; k < Math.Min(instrs.Count, i + 18); k++)
+                    {
+                        if (instrs[k].Operand is MethodReference mr)
+                        {
+                            if (mr.Name == "OrderBy") sawOrder = true;
+                            if (mr.Name == "ToList") sawToList = true;
+                        }
+                        if (sawOrder && sawToList && instrs[k].OpCode == OpCodes.Stsfld &&
+                            instrs[k].Operand is FieldReference sfr && sfr.Name == "monstersSortedDrawList")
+                        {
+                            startIdx = i;
+                            endIdx = k;
+                            break;
+                        }
+                    }
+                    if (startIdx >= 0) break;
+                }
+            }
+            if (startIdx < 0 || endIdx < 0)
+                throw new Exception("Could not locate monstersSortedDrawList.OrderBy().ToList() in WorldManager.Draw");
+
+            var sortStart = instrs[startIdx];
+            var afterSort = instrs[endIdx + 1];
+            var guardStart = Instruction.Create(OpCodes.Ldsfld, fMonstersList);
+            foreach (var ins in instrs)
+            {
+                if (ins.Operand == sortStart) ins.Operand = guardStart;
+            }
+            il.InsertBefore(sortStart, guardStart);
+            il.InsertBefore(sortStart, Instruction.Create(OpCodes.Callvirt, mGetCount));
+            il.InsertBefore(sortStart, Instruction.Create(OpCodes.Ldc_I4_1));
+            il.InsertBefore(sortStart, Instruction.Create(OpCodes.Ble, afterSort));
+        }
+    }
+
+    private static void PatchDrawProfileHook(ModuleDefinition mod, MethodReference beginSample, MethodReference endDrawSample)
+    {
+        var game1 = mod.GetType("TerrorOfHemasaurus.Game1") ?? throw new Exception("Game1 not found");
+        var draw = game1.Methods.First(m => m.Name == "Draw" && m.Parameters.Count == 1);
+        ExpandShortBranches(draw.Body);
+
+        var vStart = new VariableDefinition(mod.TypeSystem.Int64);
+        draw.Body.Variables.Add(vStart);
+        draw.Body.InitLocals = true;
+
+        var il = draw.Body.GetILProcessor();
+        var origFirst = draw.Body.Instructions[0];
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, beginSample));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Stloc, vStart));
+
+        InsertBeforeAllRetsSafe(draw,
+            Instruction.Create(OpCodes.Ldloc, vStart),
+            Instruction.Create(OpCodes.Call, endDrawSample));
     }
 }

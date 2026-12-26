@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Content;
@@ -17,6 +18,9 @@ namespace TohPortHelper
         public static readonly bool OptLazyMusic;
         public static readonly bool OptCullDraw;
         public static readonly bool OptParticles;
+        public static readonly bool OptAdaptivePhysics;
+        public static readonly bool OptDistortionSkip;
+        public static readonly bool OptAudioThrottle;
         public static readonly bool IsLowRam;
         public static readonly bool QaUnlockAll;
         public static readonly string QaAutoStage;
@@ -39,6 +43,9 @@ namespace TohPortHelper
             OptLazyMusic = GetEnvBool("TOH_OPT_LAZY_MUSIC", true);
             OptCullDraw = GetEnvBool("TOH_OPT_CULL_DRAW", true);
             OptParticles = GetEnvBool("TOH_OPT_PARTICLES", true);
+            OptAdaptivePhysics = GetEnvBool("TOH_OPT_ADAPTIVE_PHYSICS", true);
+            OptDistortionSkip = GetEnvBool("TOH_OPT_DISTORTION_SKIP", true);
+            OptAudioThrottle = GetEnvBool("TOH_OPT_AUDIO_THROTTLE", true);
             QaUnlockAll = GetEnvBool("TOH_QA_UNLOCK_ALL", false);
             QaAutoStage = Environment.GetEnvironmentVariable("TOH_QA_STAGE") ?? "";
             // On low-RAM/entry-CPU handhelds (R36S), 20ms prevents the 2x-Update VSync cliff (40->15 FPS)
@@ -54,7 +61,8 @@ namespace TohPortHelper
                 "[PortMaster] Terror of Hemasaurus ARM64 Helper active: " +
                 $"ram={SystemRamMb}MB low_ram={IsLowRam} bloom_mip={OptBloom} bloom_halfres={OptBloomHalfRes} " +
                 $"free_boot={OptFreeBoot} skip_boot_fx={OptSkipBootFx} lazy_music={OptLazyMusic} " +
-                $"cull_draw={OptCullDraw} opt_particles={OptParticles} max_elapsed_ms={MaxElapsedMs} ccd={PhysicsCcd}" +
+                $"cull_draw={OptCullDraw} opt_particles={OptParticles} adapt_phys={OptAdaptivePhysics} " +
+                $"dist_skip={OptDistortionSkip} audio_throt={OptAudioThrottle} max_elapsed_ms={MaxElapsedMs} ccd={PhysicsCcd}" +
                 (PhysicsVelIter > 0 ? $" vel_iter={PhysicsVelIter}" : "") +
                 (PhysicsPosIter > 0 ? $" pos_iter={PhysicsPosIter}" : "") +
                 (ProfileEnabled ? " profile=True" : "") +
@@ -106,9 +114,17 @@ namespace TohPortHelper
         private static bool _bloomFieldsResolved;
         private static FieldInfo _fWidth, _fHeight, _fFormat, _fGraphics;
         private static FieldInfo _fMip0, _fMip1, _fMip2, _fMip3, _fMip4, _fMip5;
-        private static FieldInfo _fStrengthMult;
+        private static FieldInfo _fStrengthMult, _fBloomEnabled;
+        private static FieldInfo _fDownPasses, _fStr1, _fStr2, _fRad1, _fRad2;
         private static MethodInfo _mDispose;
         private static Texture2D _blackTex1x1;
+
+        // SFX throttle timestamps (0=explosion, 1=scream)
+        private static readonly long[] _sfxLastTicks = new long[4];
+
+        // Lightweight Draw profiler accumulators (active only when TOH_PROFILE=1)
+        internal static long DrawTicksAccum;
+        internal static int DrawFramesAccum;
 
         // Temporary ContentManager for BootUp logos (200.7 MiB freed upon reaching Menu)
         private static ContentManager _bootContent;
@@ -396,7 +412,18 @@ namespace TohPortHelper
             _fMip4 = bloomType.GetField("_bloomRenderTarget2DMip4", bf);
             _fMip5 = bloomType.GetField("_bloomRenderTarget2DMip5", bf);
             _fStrengthMult = bloomType.GetField("BloomStrengthMultiplier", bf);
+            _fDownPasses = bloomType.GetField("BloomDownsamplePasses", bf);
+            _fStr1 = bloomType.GetField("_bloomStrength1", bf);
+            _fStr2 = bloomType.GetField("_bloomStrength2", bf);
+            _fRad1 = bloomType.GetField("_bloomRadius1", bf);
+            _fRad2 = bloomType.GetField("_bloomRadius2", bf);
             _mDispose = bloomType.GetMethod("Dispose", bf);
+            Assembly asm = GetGameAssembly();
+            if (asm != null)
+            {
+                _fBloomEnabled = asm.GetType("TerrorOfHemasaurus.EffectManager")
+                    ?.GetField("BloomEnabled", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            }
             _bloomFieldsResolved = true;
         }
 
@@ -406,8 +433,9 @@ namespace TohPortHelper
                 return null;
 
             ResolveBloomFields(bloomFilter.GetType());
+            bool bloomOn = _fBloomEnabled == null || (bool)_fBloomEnabled.GetValue(null);
             float mult = (float)_fStrengthMult.GetValue(bloomFilter);
-            if (mult <= 0.001f)
+            if (!bloomOn || mult <= 0.001f)
             {
                 GraphicsDevice gd = (GraphicsDevice)_fGraphics.GetValue(bloomFilter);
                 if (gd != null)
@@ -425,6 +453,23 @@ namespace TohPortHelper
             {
                 width = Math.Max(1, width / 2);
                 height = Math.Max(1, height / 2);
+            }
+
+            // On low-RAM R36S (640x480), use the game's own 2-downsample Cheap preset
+            // (320x240 -> 160x120 -> 80x60: 5 FBO passes instead of 11, saving 6 FBO switches/frame).
+            if (PortConfig.IsLowRam && PortConfig.OptBloomHalfRes && _fDownPasses != null)
+            {
+                int curW = (int)_fWidth.GetValue(bloomFilter);
+                int curH = (int)_fHeight.GetValue(bloomFilter);
+                if (curW == width && curH == height && (int)_fDownPasses.GetValue(bloomFilter) > 2)
+                {
+                    _fDownPasses.SetValue(bloomFilter, 2);
+                    _fStr1?.SetValue(bloomFilter, 0.8f);
+                    _fStr2?.SetValue(bloomFilter, 2.0f);
+                    _fRad1?.SetValue(bloomFilter, 2.0f);
+                    _fRad2?.SetValue(bloomFilter, 2.0f);
+                    Console.WriteLine("[PortMaster] Low-RAM Bloom tuned to 2-downsample Cheap pyramid (5 FBO passes vs 11)");
+                }
             }
 
             return null;
@@ -456,9 +501,10 @@ namespace TohPortHelper
             int w0 = Math.Max(1, width);  int h0 = Math.Max(1, height);
             int w1 = Math.Max(1, w0 / 2); int h1 = Math.Max(1, h0 / 2);
             int w2 = Math.Max(1, w1 / 2); int h2 = Math.Max(1, h1 / 2);
-            int w3 = Math.Max(1, w2 / 2); int h3 = Math.Max(1, h2 / 2);
-            int w4 = Math.Max(1, w3 / 2); int h4 = Math.Max(1, h3 / 2);
-            int w5 = Math.Max(1, w4 / 2); int h5 = Math.Max(1, h4 / 2);
+            bool cheapMips = PortConfig.IsLowRam && PortConfig.OptBloomHalfRes;
+            int w3 = cheapMips ? 1 : Math.Max(1, w2 / 2); int h3 = cheapMips ? 1 : Math.Max(1, h2 / 2);
+            int w4 = cheapMips ? 1 : Math.Max(1, w3 / 2); int h4 = cheapMips ? 1 : Math.Max(1, h3 / 2);
+            int w5 = cheapMips ? 1 : Math.Max(1, w4 / 2); int h5 = cheapMips ? 1 : Math.Max(1, h4 / 2);
 
             _fMip0.SetValue(bloomFilter, new RenderTarget2D(gd, w0, h0, false, fmt, DepthFormat.None, 0, RenderTargetUsage.DiscardContents));
             _fMip1.SetValue(bloomFilter, new RenderTarget2D(gd, w1, h1, false, fmt, DepthFormat.None, 0, RenderTargetUsage.PreserveContents));
@@ -486,6 +532,34 @@ namespace TohPortHelper
             if (!PortConfig.OptCullDraw) return false;
             float halfView = (pixelWidth > 0 ? pixelWidth : 640) * 0.5f + 320f;
             return x < camCenterX - halfView || x > camCenterX + halfView;
+        }
+
+        // ---- SFX flood throttle (prevents InstancePlayLimitException storms during tall collapses) ----
+        public static bool CanPlaySfx(int bucket, int minIntervalMs)
+        {
+            if (!PortConfig.OptAudioThrottle) return true;
+            if ((uint)bucket >= (uint)_sfxLastTicks.Length) return true;
+            long now = Stopwatch.GetTimestamp();
+            long minTicks = (long)(Stopwatch.Frequency * (minIntervalMs / 1000.0));
+            if (now - _sfxLastTicks[bucket] < minTicks)
+                return false;
+            _sfxLastTicks[bucket] = now;
+            return true;
+        }
+
+        // ---- Optional Draw timing hook (no-op unless TOH_PROFILE=1) ----
+        public static long BeginProfileSample()
+        {
+            return PortConfig.ProfileEnabled ? Stopwatch.GetTimestamp() : 0L;
+        }
+
+        public static void EndDrawSample(long startTicks)
+        {
+            if (startTicks != 0L)
+            {
+                DrawTicksAccum += Stopwatch.GetTimestamp() - startTicks;
+                DrawFramesAccum++;
+            }
         }
 
         // ---- QA Stage Unlock Hook (OFF unless TOH_QA_UNLOCK_ALL=1) ----
