@@ -16,6 +16,8 @@ namespace TohPortHelper
         public static readonly bool OptSkipBootFx;
         public static readonly bool OptLazyMusic;
         public static readonly bool OptCullDraw;
+        public static readonly bool OptParticles;
+        public static readonly bool IsLowRam;
         public static readonly bool QaUnlockAll;
         public static readonly string QaAutoStage;
         public static readonly int SystemRamMb;
@@ -28,16 +30,19 @@ namespace TohPortHelper
         static PortConfig()
         {
             SystemRamMb = DetectSystemRamMb();
+            IsLowRam = SystemRamMb > 0 && SystemRamMb < 1536;
             OptBloom = GetEnvBool("TOH_OPT_BLOOM", true);
             OptBloomHalfRes = GetEnvBool("TOH_OPT_BLOOM_HALFRES", true);
             OptFreeBoot = GetEnvBool("TOH_OPT_FREE_BOOT", true);
             // Auto-skip 176.4 MiB 6800x6800 splash shimmer texture on <=1.5 GB RAM handhelds (e.g. R36S)
-            OptSkipBootFx = GetEnvBool("TOH_OPT_SKIP_BOOT_FX", SystemRamMb > 0 && SystemRamMb < 1536);
+            OptSkipBootFx = GetEnvBool("TOH_OPT_SKIP_BOOT_FX", IsLowRam);
             OptLazyMusic = GetEnvBool("TOH_OPT_LAZY_MUSIC", true);
             OptCullDraw = GetEnvBool("TOH_OPT_CULL_DRAW", true);
+            OptParticles = GetEnvBool("TOH_OPT_PARTICLES", true);
             QaUnlockAll = GetEnvBool("TOH_QA_UNLOCK_ALL", false);
             QaAutoStage = Environment.GetEnvironmentVariable("TOH_QA_STAGE") ?? "";
-            MaxElapsedMs = GetEnvInt("TOH_MAX_ELAPSED_MS", 34);
+            // On low-RAM/entry-CPU handhelds (R36S), 20ms prevents the 2x-Update VSync cliff (40->15 FPS)
+            MaxElapsedMs = GetEnvInt("TOH_MAX_ELAPSED_MS", IsLowRam ? 20 : 34);
             // Zero bodies in Terror of Hemasaurus use IsBullet=true; disabling SolveTOI CCD avoids
             // scanning 5,500+ sleeping building contacts twice per tick (saves 6-45ms/step on heavy stages).
             PhysicsCcd = GetEnvInt("TOH_PHYSICS_CCD", 0);
@@ -47,9 +52,9 @@ namespace TohPortHelper
 
             Console.WriteLine(
                 "[PortMaster] Terror of Hemasaurus ARM64 Helper active: " +
-                $"ram={SystemRamMb}MB bloom_mip={OptBloom} bloom_halfres={OptBloomHalfRes} " +
+                $"ram={SystemRamMb}MB low_ram={IsLowRam} bloom_mip={OptBloom} bloom_halfres={OptBloomHalfRes} " +
                 $"free_boot={OptFreeBoot} skip_boot_fx={OptSkipBootFx} lazy_music={OptLazyMusic} " +
-                $"cull_draw={OptCullDraw} max_elapsed_ms={MaxElapsedMs} ccd={PhysicsCcd}" +
+                $"cull_draw={OptCullDraw} opt_particles={OptParticles} max_elapsed_ms={MaxElapsedMs} ccd={PhysicsCcd}" +
                 (PhysicsVelIter > 0 ? $" vel_iter={PhysicsVelIter}" : "") +
                 (PhysicsPosIter > 0 ? $" pos_iter={PhysicsPosIter}" : "") +
                 (ProfileEnabled ? " profile=True" : "") +
@@ -416,7 +421,7 @@ namespace TohPortHelper
                 }
             }
 
-            if (PortConfig.OptBloomHalfRes && width >= 1280)
+            if (PortConfig.OptBloomHalfRes && (width >= 1280 || PortConfig.IsLowRam))
             {
                 width = Math.Max(1, width / 2);
                 height = Math.Max(1, height / 2);
@@ -466,7 +471,7 @@ namespace TohPortHelper
             return true;
         }
 
-        // ---- Off-screen Building Draw Culling (zero visual loss, skips ~75% of SpriteBatch draws on 35-building stages) ----
+        // ---- Off-screen Building & Ambient Draw Culling (zero visual loss) ----
         public static bool IsBuildingOffscreen(float xPos, int blockWidth, float camCenterX, int pixelWidth)
         {
             if (!PortConfig.OptCullDraw) return false;
@@ -474,6 +479,13 @@ namespace TohPortHelper
             float bLeft = xPos - 64f;
             float bRight = xPos + blockWidth * 16f + 64f;
             return bRight < camCenterX - halfView || bLeft > camCenterX + halfView;
+        }
+
+        public static bool IsPointOffscreenX(float x, float camCenterX, int pixelWidth)
+        {
+            if (!PortConfig.OptCullDraw) return false;
+            float halfView = (pixelWidth > 0 ? pixelWidth : 640) * 0.5f + 320f;
+            return x < camCenterX - halfView || x > camCenterX + halfView;
         }
 
         // ---- QA Stage Unlock Hook (OFF unless TOH_QA_UNLOCK_ALL=1) ----

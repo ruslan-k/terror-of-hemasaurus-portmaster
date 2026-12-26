@@ -253,10 +253,20 @@ internal static class Program
         Console.WriteLine("[Patch 6] QA + runtime tuning hooks applied");
 
         // ------------------------------------------------------------
-        // 7. Off-screen Building Draw Culling in WorldManager.Draw
+        // 7. Off-screen Building & Ambient Culling + Sleeping Block Fast-Skip
+        //    + Zero-Alloc PeopleManager Y-Sort
         // ------------------------------------------------------------
         PatchWorldManagerBuildingCull(mod, ImportHelper("TohPortHelper.PortPatches", "IsBuildingOffscreen", 4));
         Console.WriteLine("[Patch 7] Off-screen building draw culling applied in WorldManager.Draw");
+
+        PatchAmbientObjectCull(mod, ImportHelper("TohPortHelper.PortPatches", "IsPointOffscreenX", 3));
+        Console.WriteLine("[Patch 8] Off-screen ambient object & light culling applied in AmbientObject.Draw/DrawLights");
+
+        PatchSleepingBuildingBlockSkip(mod);
+        Console.WriteLine("[Patch 9] Untouched sleeping BuildingBlock fast-skip applied in BuildingBlock.Update");
+
+        PatchPeopleManagerZeroAllocSort(mod);
+        Console.WriteLine("[Patch 10] Zero-allocation in-place Y-sort applied in PeopleManager.Update");
 
         Directory.CreateDirectory(Path.GetDirectoryName(outputExe)!);
         asm.Write(outputExe);
@@ -636,5 +646,314 @@ internal static class Program
         il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Call, isOffscreenHelper));
         il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Brtrue, outerMoveNextStart));
         il.InsertBefore(ldfldBlocks, Instruction.Create(OpCodes.Ldloc, bldgLocal));
+    }
+
+    private static void PatchAmbientObjectCull(ModuleDefinition mod, MethodReference isOffscreenXHelper)
+    {
+        var ambType = mod.GetType("TerrorOfHemasaurus.AmbientObject") ?? throw new Exception("AmbientObject not found");
+        var spriteType = mod.GetType("TerrorOfHemasaurus.Sprite") ?? throw new Exception("Sprite not found");
+        var camType = mod.GetType("TerrorOfHemasaurus.Camera") ?? throw new Exception("Camera not found");
+        var overlayType = mod.GetType("TerrorOfHemasaurus.Overlay") ?? throw new Exception("Overlay not found");
+
+        var fExpired = ambType.Fields.First(f => f.Name == "expired");
+        var fSprite = ambType.Fields.First(f => f.Name == "sprite");
+        var fWorldLoc = spriteType.Fields.First(f => f.Name == "worldLocation");
+        var fCamPos = camType.Fields.First(f => f.Name == "position");
+        var fScreenCenter = camType.Fields.First(f => f.Name == "ScreenCenter");
+        var fPixelWidth = overlayType.Fields.First(f => f.Name == "PixelWidth");
+        var fVecX = mod.ImportReference(fCamPos.FieldType.Resolve().Fields.First(f => f.Name == "X"));
+
+        foreach (string mName in new[] { "Draw", "DrawLights" })
+        {
+            var m = ambType.Methods.First(x => x.Name == mName && x.Parameters.Count == 1);
+            var il = m.Body.GetILProcessor();
+            var origFirst = m.Body.Instructions[0];
+            var retInst = Instruction.Create(OpCodes.Ret);
+
+            // if (this.expired) return;
+            // if (this.sprite != null && PortPatches.IsPointOffscreenX(this.sprite.worldLocation.X,
+            //     Camera.position.X + Camera.ScreenCenter.X, Overlay.PixelWidth)) return;
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fExpired));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, retInst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fSprite));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fSprite));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldflda, fWorldLoc));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldsflda, fCamPos));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldsflda, fScreenCenter));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fVecX));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Add));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldsfld, fPixelWidth));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Call, isOffscreenXHelper));
+            il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+            il.InsertBefore(origFirst, retInst);
+        }
+    }
+
+    private static void PatchSleepingBuildingBlockSkip(ModuleDefinition mod)
+    {
+        var bbType = mod.GetType("TerrorOfHemasaurus.BuildingBlock") ?? throw new Exception("BuildingBlock not found");
+        var spriteType = mod.GetType("TerrorOfHemasaurus.Sprite") ?? throw new Exception("Sprite not found");
+        var wmType = mod.GetType("TerrorOfHemasaurus.WorldManager") ?? throw new Exception("WorldManager not found");
+
+        var upd = bbType.Methods.First(m => m.Name == "Update" && m.Parameters.Count == 1);
+        var fExpired = bbType.Fields.First(f => f.Name == "Expired");
+        var fBody = bbType.Fields.First(f => f.Name == "body");
+        var fOnFire = bbType.Fields.First(f => f.Name == "onFire");
+        var fShake = bbType.Fields.First(f => f.Name == "shakeTimer");
+        var fSpot = bbType.Fields.First(f => f.Name == "SpotLightLoaded");
+        var fHp = bbType.Fields.First(f => f.Name == "HitPoints");
+        var fMaxHp = bbType.Fields.First(f => f.Name == "MaxHitPoints");
+        var fSprite = bbType.Fields.First(f => f.Name == "blockSprite");
+        var fCurFrame = spriteType.Fields.First(f => f.Name == "currentFrame");
+        var fWorldTimer = wmType.Fields.First(f => f.Name == "WorldTimer");
+
+        var bodyTypeDef = fBody.FieldType.Resolve();
+        var getAwake = mod.ImportReference(bodyTypeDef.Properties.First(p => p.Name == "Awake").GetMethod);
+
+        // Insert fast-skip at the very top of BuildingBlock.Update(GameTime):
+        // if (!Expired && body != null && !body.Awake && !onFire && shakeTimer <= 0f &&
+        //     !SpotLightLoaded && HitPoints >= MaxHitPoints && blockSprite != null &&
+        //     blockSprite.currentFrame == 0 && WorldManager.WorldTimer > 6f)
+        //     return;
+        var il = upd.Body.GetILProcessor();
+        var origFirst = upd.Body.Instructions[0];
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fExpired));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldsfld, fWorldTimer));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldc_R4, 6.0f));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ble_Un, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fOnFire));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fShake));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldc_R4, 0.0f));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Bgt_Un, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fSpot));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fHp));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fMaxHp));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Blt_Un, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fSprite));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fSprite));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fCurFrame));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fBody));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brfalse, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ldfld, fBody));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Callvirt, getAwake));
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Brtrue, origFirst));
+
+        il.InsertBefore(origFirst, Instruction.Create(OpCodes.Ret));
+    }
+
+    private static void PatchPeopleManagerZeroAllocSort(ModuleDefinition mod)
+    {
+        var pmType = mod.GetType("TerrorOfHemasaurus.PeopleManager") ?? throw new Exception("PeopleManager not found");
+        var personType = mod.GetType("TerrorOfHemasaurus.Person") ?? throw new Exception("Person not found");
+        var spriteType = mod.GetType("TerrorOfHemasaurus.Sprite") ?? throw new Exception("Sprite not found");
+
+        var fPersonList = pmType.Fields.First(f => f.Name == "personList");
+        var fWorldLoc = spriteType.Fields.First(f => f.Name == "worldLocation");
+        var fVecY = mod.ImportReference(fWorldLoc.FieldType.Resolve().Fields.First(f => f.Name == "Y"));
+
+        var listGit = (GenericInstanceType)fPersonList.FieldType;
+        var listDef = listGit.Resolve();
+
+        MethodReference MakeListMethod(string name, int paramCount)
+        {
+            var md = listDef.Methods.First(m => m.Name == name && m.Parameters.Count == paramCount);
+            var mr = new MethodReference(md.Name, md.ReturnType, listGit)
+            {
+                HasThis = md.HasThis,
+                ExplicitThis = md.ExplicitThis,
+                CallingConvention = md.CallingConvention
+            };
+            foreach (var p in md.Parameters)
+                mr.Parameters.Add(new ParameterDefinition(p.ParameterType));
+            return mod.ImportReference(mr);
+        }
+
+        var mGetCount = MakeListMethod("get_Count", 0);
+        var mGetItem = MakeListMethod("get_Item", 1);
+        var mSetItem = MakeListMethod("set_Item", 2);
+
+        // Emit PeopleManager.SortPersonListInPlace():
+        // Stable O(N) insertion sort directly on PeopleManager.personList (0 bytes allocated!)
+        var sortMethod = new MethodDefinition(
+            "SortPersonListInPlace",
+            MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig,
+            mod.TypeSystem.Void);
+        pmType.Methods.Add(sortMethod);
+
+        var vList = new VariableDefinition(fPersonList.FieldType);
+        var vCount = new VariableDefinition(mod.TypeSystem.Int32);
+        var vI = new VariableDefinition(mod.TypeSystem.Int32);
+        var vJ = new VariableDefinition(mod.TypeSystem.Int32);
+        var vKey = new VariableDefinition(personType);
+        var vKeyY = new VariableDefinition(mod.TypeSystem.Single);
+        var vCand = new VariableDefinition(personType);
+        sortMethod.Body.Variables.Add(vList);
+        sortMethod.Body.Variables.Add(vCount);
+        sortMethod.Body.Variables.Add(vI);
+        sortMethod.Body.Variables.Add(vJ);
+        sortMethod.Body.Variables.Add(vKey);
+        sortMethod.Body.Variables.Add(vKeyY);
+        sortMethod.Body.Variables.Add(vCand);
+        sortMethod.Body.InitLocals = true;
+
+        var sil = sortMethod.Body.GetILProcessor();
+        var lblOuterCond = Instruction.Create(OpCodes.Ldloc, vI);
+        var lblOuterBody = Instruction.Create(OpCodes.Ldloc, vList);
+        var lblInnerCond = Instruction.Create(OpCodes.Ldloc, vJ);
+        var lblInnerDone = Instruction.Create(OpCodes.Ldloc, vList);
+        var lblRet = Instruction.Create(OpCodes.Ret);
+
+        // list = PeopleManager.personList; count = list.Count; i = 1; goto outerCond;
+        sil.Append(Instruction.Create(OpCodes.Ldsfld, fPersonList));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vList));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vList));
+        sil.Append(Instruction.Create(OpCodes.Callvirt, mGetCount));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vCount));
+        sil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vI));
+        sil.Append(Instruction.Create(OpCodes.Br, lblOuterCond));
+
+        // outerBody:
+        // key = list[i]; keyY = key.worldLocation.Y; j = i - 1;
+        sil.Append(lblOuterBody);
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vI));
+        sil.Append(Instruction.Create(OpCodes.Callvirt, mGetItem));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vKey));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vKey));
+        sil.Append(Instruction.Create(OpCodes.Ldflda, fWorldLoc));
+        sil.Append(Instruction.Create(OpCodes.Ldfld, fVecY));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vKeyY));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vI));
+        sil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        sil.Append(Instruction.Create(OpCodes.Sub));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vJ));
+
+        // innerCond: if (j < 0) goto innerDone; cand = list[j]; if (cand.worldLocation.Y <= keyY) goto innerDone;
+        sil.Append(lblInnerCond);
+        sil.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+        sil.Append(Instruction.Create(OpCodes.Blt, lblInnerDone));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vList));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vJ));
+        sil.Append(Instruction.Create(OpCodes.Callvirt, mGetItem));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vCand));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vCand));
+        sil.Append(Instruction.Create(OpCodes.Ldflda, fWorldLoc));
+        sil.Append(Instruction.Create(OpCodes.Ldfld, fVecY));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vKeyY));
+        sil.Append(Instruction.Create(OpCodes.Ble_Un, lblInnerDone));
+
+        // list[j + 1] = cand; j--; goto innerCond;
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vList));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vJ));
+        sil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        sil.Append(Instruction.Create(OpCodes.Add));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vCand));
+        sil.Append(Instruction.Create(OpCodes.Callvirt, mSetItem));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vJ));
+        sil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        sil.Append(Instruction.Create(OpCodes.Sub));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vJ));
+        sil.Append(Instruction.Create(OpCodes.Br, lblInnerCond));
+
+        // innerDone: list[j + 1] = key; i++;
+        sil.Append(lblInnerDone);
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vJ));
+        sil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        sil.Append(Instruction.Create(OpCodes.Add));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vKey));
+        sil.Append(Instruction.Create(OpCodes.Callvirt, mSetItem));
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vI));
+        sil.Append(Instruction.Create(OpCodes.Ldc_I4_1));
+        sil.Append(Instruction.Create(OpCodes.Add));
+        sil.Append(Instruction.Create(OpCodes.Stloc, vI));
+
+        // outerCond: if (i < count) goto outerBody; ret;
+        sil.Append(lblOuterCond);
+        sil.Append(Instruction.Create(OpCodes.Ldloc, vCount));
+        sil.Append(Instruction.Create(OpCodes.Blt, lblOuterBody));
+        sil.Append(lblRet);
+
+        // Replace `personList = personList.OrderBy(...).ToList();` in PeopleManager.Update & ForceSortPeople
+        int replaced = 0;
+        foreach (string mName in new[] { "Update", "ForceSortPeople" })
+        {
+            var m = pmType.Methods.FirstOrDefault(x => x.Name == mName);
+            if (m == null) continue;
+            var instrs = m.Body.Instructions;
+            var il = m.Body.GetILProcessor();
+
+            // Find: ldsfld personList ... call OrderBy ... call ToList ... stsfld personList
+            int startIdx = -1, endIdx = -1;
+            for (int i = 0; i < instrs.Count; i++)
+            {
+                if (instrs[i].OpCode == OpCodes.Ldsfld && instrs[i].Operand is FieldReference fr && fr.Name == "personList")
+                {
+                    // Search forward up to 15 instructions for stsfld personList after OrderBy/ToList
+                    bool sawOrderBy = false, sawToList = false;
+                    for (int k = i + 1; k < Math.Min(instrs.Count, i + 18); k++)
+                    {
+                        if (instrs[k].Operand is MethodReference mr)
+                        {
+                            if (mr.Name == "OrderBy") sawOrderBy = true;
+                            if (mr.Name == "ToList") sawToList = true;
+                        }
+                        if (sawOrderBy && sawToList && instrs[k].OpCode == OpCodes.Stsfld &&
+                            instrs[k].Operand is FieldReference sfr && sfr.Name == "personList")
+                        {
+                            startIdx = i;
+                            endIdx = k;
+                            break;
+                        }
+                    }
+                    if (startIdx >= 0) break;
+                }
+            }
+            if (startIdx >= 0)
+            {
+                instrs[startIdx].OpCode = OpCodes.Call;
+                instrs[startIdx].Operand = sortMethod;
+                for (int k = startIdx + 1; k <= endIdx; k++)
+                {
+                    instrs[k].OpCode = OpCodes.Nop;
+                    instrs[k].Operand = null;
+                }
+                replaced++;
+            }
+        }
+        if (replaced == 0)
+            throw new Exception("Could not locate personList.OrderBy(...).ToList() in PeopleManager");
     }
 }

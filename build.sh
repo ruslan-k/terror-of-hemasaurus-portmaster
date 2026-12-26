@@ -110,7 +110,7 @@ done
 
 # 4. Patch TerrorOfHemasaurus.exe & MonoGame.Framework.dll (Native OpenGL ES 3.0 + optimizations)
 echo "[4/4] Patching TerrorOfHemasaurus.exe and MonoGame.Framework.dll..."
-"$DOTNET" run --project "$ROOT/tools/TohPatcher/TohPatcher.csproj" -c Release --no-build -- \
+"$DOTNET" "$ROOT/tools/TohPatcher/bin/Release/net8.0/TohPatcher.dll" \
   "$GAME_SRC/TerrorOfHemasaurus.exe" \
   "$GD/TohPortHelper.dll" \
   "$GD/TerrorOfHemasaurus.exe" \

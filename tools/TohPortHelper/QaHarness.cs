@@ -16,8 +16,15 @@ namespace TohPortHelper
 
         private static bool _runtimeTuned;
         private static bool _physicsTuned;
+        private static Game _gameInstance;
+        private static FieldInfo _fWorldTimer;
+        private static bool _inSettlingMode;
         private static bool _profResolved;
         private static FieldInfo _fWorld, _fProfGameState, _fProfFps;
+        private static FieldInfo _fPUpdTimer, _fPDrawTimer, _fPLightTimer;
+        private static FieldInfo _fPHighNorm, _fPHighFire, _fPHighTop;
+        private static FieldInfo _fCivCount, _fEnemyCount, _fTimerSw;
+        private static long _prevPUpdTicks, _prevPDrawTicks, _prevPLightTicks;
         private static double _profAccumMs;
         private static int _profFrames;
         private static long _profLastStamp;
@@ -66,8 +73,27 @@ namespace TohPortHelper
                                 var inst = g1?.GetField("instance", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(null) as Game;
                                 if (inst != null)
                                 {
+                                    _gameInstance = inst;
                                     inst.MaxElapsedTime = TimeSpan.FromMilliseconds(PortConfig.MaxElapsedMs);
                                     Console.WriteLine($"[PortMaster] Set Game.MaxElapsedTime={PortConfig.MaxElapsedMs}ms (spiral-of-death guard)");
+                                }
+                                _fWorldTimer = a.GetType("TerrorOfHemasaurus.WorldManager")?.GetField("WorldTimer", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                                if (PortConfig.OptParticles)
+                                {
+                                    var pm = a.GetType("TerrorOfHemasaurus.ParticleManager");
+                                    var bf = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                                    if (pm != null)
+                                    {
+                                        int pNorm = PortConfig.IsLowRam ? 800 : 2000;
+                                        int pFire = PortConfig.IsLowRam ? 350 : 800;
+                                        int pTop  = PortConfig.IsLowRam ? 350 : 800;
+                                        int pDist = PortConfig.IsLowRam ? 200 : 400;
+                                        pm.GetField("maxParticlesNormal", bf)?.SetValue(null, pNorm);
+                                        pm.GetField("maxParticlesFire", bf)?.SetValue(null, pFire);
+                                        pm.GetField("maxParticlesTopLayer", bf)?.SetValue(null, pTop);
+                                        pm.GetField("maxParticlesDistortion", bf)?.SetValue(null, pDist);
+                                        Console.WriteLine($"[PortMaster] Tuned ParticleManager pools: normal={pNorm} fire={pFire} top={pTop} dist={pDist} (was 7500/2500/2500/2500)");
+                                    }
                                 }
                                 break;
                             }
@@ -77,6 +103,18 @@ namespace TohPortHelper
                 catch (Exception ex)
                 {
                     Console.WriteLine("[PortMaster] MaxElapsedTime warning: " + ex.Message);
+                }
+            }
+
+            // Allow faster settling during "Deturbulating Simulation." (WorldTimer < 5s), then enforce tight MaxElapsedTime in live play
+            if (_gameInstance != null && _fWorldTimer != null && PortConfig.MaxElapsedMs > 0 && PortConfig.MaxElapsedMs < 100)
+            {
+                float wt = (float)_fWorldTimer.GetValue(null);
+                bool settling = wt > 0f && wt < 5.0f;
+                if (settling != _inSettlingMode)
+                {
+                    _inSettlingMode = settling;
+                    _gameInstance.MaxElapsedTime = TimeSpan.FromMilliseconds(settling ? 100 : PortConfig.MaxElapsedMs);
                 }
             }
 
@@ -114,6 +152,18 @@ namespace TohPortHelper
                         var g1 = a.GetType("TerrorOfHemasaurus.Game1");
                         _fProfGameState = g1?.GetField("gameState", bf);
                         _fProfFps = g1?.GetField("_fps", bf);
+                        var pm = a.GetType("TerrorOfHemasaurus.ParticleManager");
+                        _fPUpdTimer = pm?.GetField("particleUpdateTimer", bf);
+                        _fPDrawTimer = pm?.GetField("particleDrawTimer", bf);
+                        _fPLightTimer = pm?.GetField("particleDrawLightTimer", bf);
+                        _fPHighNorm = pm?.GetField("highestEnabledIndexNormal", bf);
+                        _fPHighFire = pm?.GetField("highestEnabledIndexFire", bf);
+                        _fPHighTop = pm?.GetField("highestEnabledIndexTopLayer", bf);
+                        var pt = a.GetType("TerrorOfHemasaurus.Profiler+Timer");
+                        _fTimerSw = pt?.GetField("stopwatch", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        var ppl = a.GetType("TerrorOfHemasaurus.PeopleManager");
+                        _fCivCount = ppl?.GetField("LivingCivilianCount", bf);
+                        _fEnemyCount = ppl?.GetField("LivingEnemyCount", bf);
                         _profResolved = _fWorld != null;
                         break;
                     }
@@ -143,14 +193,33 @@ namespace TohPortHelper
                     if (bodies[i].Awake) awake++;
                 int gameFps = _fProfFps != null ? Convert.ToInt32(_fProfFps.GetValue(null)) : 0;
                 double updHz = _profFrames * 1000.0 / _profAccumMs;
+                long pUpd = ReadTimerTicks(_fPUpdTimer), pDraw = ReadTimerTicks(_fPDrawTimer), pLight = ReadTimerTicks(_fPLightTimer);
+                double pUpdMs = (pUpd - _prevPUpdTicks) * ticksToMs;
+                double pDrawMs = (pDraw - _prevPDrawTicks) * ticksToMs;
+                double pLightMs = (pLight - _prevPLightTicks) * ticksToMs;
+                _prevPUpdTicks = pUpd; _prevPDrawTicks = pDraw; _prevPLightTicks = pLight;
+                int hN = _fPHighNorm != null ? Convert.ToInt32(_fPHighNorm.GetValue(null)) : 0;
+                int hF = _fPHighFire != null ? Convert.ToInt32(_fPHighFire.GetValue(null)) : 0;
+                int hT = _fPHighTop != null ? Convert.ToInt32(_fPHighTop.GetValue(null)) : 0;
+                int civs = _fCivCount != null ? Convert.ToInt32(_fCivCount.GetValue(null)) : 0;
+                int enms = _fEnemyCount != null ? Convert.ToInt32(_fEnemyCount.GetValue(null)) : 0;
                 Console.WriteLine(
                     $"[TOH_PROF] draw_fps={gameFps} upd_hz={updHz:F1} " +
                     $"step_ms={w.UpdateTime * ticksToMs:F2} " +
-                    $"(con={w.ContactsUpdateTime * ticksToMs:F2} solve={w.SolveUpdateTime * ticksToMs:F2} toi={w.ContinuousPhysicsTime * ticksToMs:F2}) " +
-                    $"bodies={bodies.Count} awake={awake} contacts={w.ContactList.Count} joints={w.JointList.Count}");
+                    $"(con={w.ContactsUpdateTime * ticksToMs:F2} solve={w.SolveUpdateTime * ticksToMs:F2}) " +
+                    $"p_ms/s=(upd={pUpdMs:F0} draw={pDrawMs:F0} light={pLightMs:F0}) p_hi=({hN},{hF},{hT}) " +
+                    $"bodies={bodies.Count} awake={awake} civs={civs} enms={enms}");
             }
             _profAccumMs = 0;
             _profFrames = 0;
+        }
+
+        private static long ReadTimerTicks(FieldInfo fTimer)
+        {
+            object t = fTimer?.GetValue(null);
+            if (t == null || _fTimerSw == null) return 0;
+            var sw = _fTimerSw.GetValue(t) as Stopwatch;
+            return sw != null ? sw.ElapsedTicks : 0;
         }
 
         public static void OnUpdate(GameTime gameTime)
